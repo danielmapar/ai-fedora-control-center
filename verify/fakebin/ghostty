@@ -1,0 +1,12 @@
+#!/bin/sh
+# Fake Ghostty terminal for sandboxed GNOME Shell E2E tests.
+# Records exact argv on a single escaped line separated by | into $HOME/scenarios/actions.log.
+SC="$HOME/scenarios"
+python3 -I - "$SC/actions.log" "$@" <<'PY'
+import sys
+log_path = sys.argv[1]
+parts = ["ghostty"] + [a.replace("\n", "\\n") for a in sys.argv[2:]]
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write("|".join(parts) + "\n")
+PY
+exit 0

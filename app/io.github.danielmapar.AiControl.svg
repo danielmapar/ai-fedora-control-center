@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171b2e"/>
+      <stop offset="55%" stop-color="#1d2540"/>
+      <stop offset="100%" stop-color="#131726"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#44e3c9"/>
+      <stop offset="50%" stop-color="#5ea0ff"/>
+      <stop offset="100%" stop-color="#b37aff"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffc09f"/>
+      <stop offset="100%" stop-color="#e0663c"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="10" y="10" width="108" height="108" rx="26" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
+  <circle cx="64" cy="64" r="38" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="9"/>
+  <path d="M64 26 A38 38 0 1 1 28.6 77.8" fill="none" stroke="url(#ring)" stroke-width="9" stroke-linecap="round"/>
+  <path d="M68 41 L51 67 H64 L60 87 L77 61 H64 Z" fill="url(#accent)"/>
+</svg>

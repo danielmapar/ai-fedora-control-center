@@ -1,0 +1,9 @@
+/target/
+crates/*/target/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+verify/out-*/
+*.log
+*.json.tmp

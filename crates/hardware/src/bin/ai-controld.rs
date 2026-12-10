@@ -1,0 +1,99 @@
+//! `ai-controld`: pure Rust privileged hardware, AlienFX RGB, and kernel speed daemon.
+
+use ai_control_hardware::engine::ControlEngine;
+use ai_control_hardware::hardware::SysfsRoots;
+use ai_control_hardware::protocol::{DEFAULT_CONFIG_PATH, DEFAULT_SOCKET_PATH, VERSION};
+use ai_control_hardware::server::SocketServer;
+use clap::Parser;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
+
+static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    let fd = WAKE_WRITE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe and `fd` is a valid non-blocking pipe fd.
+        unsafe {
+            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ai-controld",
+    version = VERSION,
+    about = "Ultra-fast pure Rust fan RPM/boost, uncapped watt, AlienFX RGB, and kernel speed daemon"
+)]
+struct Args {
+    #[arg(long, env = "AI_CONTROL_SOCK", default_value = DEFAULT_SOCKET_PATH)]
+    socket: PathBuf,
+
+    #[arg(long, env = "AI_CONTROL_CONFIG", default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+
+    #[arg(long, default_value = "wheel")]
+    group: String,
+
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `handle_signal` only performs an atomic load and async-signal-safe `write(2)`.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+fn main() {
+    let args = Args::parse();
+
+    let server = match SocketServer::bind(
+        &args.socket,
+        if args.group.is_empty() {
+            None
+        } else {
+            Some(args.group.as_str())
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[ai-controld] failed to bind socket: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    WAKE_WRITE_FD.store(server.wake_fd(), Ordering::SeqCst);
+    install_signal_handlers();
+
+    let engine = ControlEngine::new(SysfsRoots::default(), &args.config, args.dry_run);
+    let eng_loop = Arc::clone(&engine);
+    let control_thread = thread::Builder::new()
+        .name("ac-control".into())
+        .spawn(move || eng_loop.run_loop())
+        .expect("spawn control thread");
+
+    eprintln!(
+        "[ai-controld] v{VERSION} listening on {} (dry_run={})",
+        args.socket.display(),
+        args.dry_run
+    );
+
+    server.run(Arc::clone(&engine));
+
+    eprintln!("[ai-controld] shutting down cleanly");
+    WAKE_WRITE_FD.store(-1, Ordering::SeqCst);
+    engine.stop();
+    let _ = control_thread.join();
+}

@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# AI Fedora Control Center — Unified CLI & GNOME Shell Launcher.
+#   ai-control               -> enable extension if needed & open the top-bar menu
+#   ai-control --quit        -> disable the top-bar extension cleanly
+#   ai-control check [...]   -> run read-only Rust update & NVMe check
+#   ai-control update [...]  -> run full Rust update + cleanup
+#   ai-control clean [tier]  -> run NVMe & app trash cleanup (safe|deep|aggressive)
+#   ai-control sync          -> sync all Desktop/Workspace GitHub repos & Agent Skills
+#   ai-control <hw-subcmd>   -> forward status|stream|fan|power|profile|uncap|stock|light|optimize|auto-all|max-all|ping to ai-control-hw
+
+set -euo pipefail
+
+UUID="ai-control@danielmapar"
+DBUS_DEST="org.gnome.Shell"
+DBUS_PATH="/io/github/danielmapar/AiControl"
+DBUS_IFACE="io.github.danielmapar.AiControl"
+
+UPDATER_BIN="${AI_CONTROL_UPDATER_BIN:-$HOME/.local/bin/ai-control-updater}"
+HW_BIN="${AI_CONTROL_HW_BIN:-$HOME/.local/bin/ai-control-hw}"
+
+open_menu() {
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        gnome-extensions enable "$UUID" >/dev/null 2>&1 || true
+    fi
+    if command -v gdbus >/dev/null 2>&1; then
+        for _ in 1 2 3 4 5; do
+            if gdbus call --session \
+                --dest "$DBUS_DEST" \
+                --object-path "$DBUS_PATH" \
+                --method "${DBUS_IFACE}.Open" >/dev/null 2>&1; then
+                return 0
+            fi
+            sleep 0.25
+        done
+    fi
+    echo "AI Fedora Control Center extension ($UUID) is not active in the current GNOME Shell session." >&2
+    echo "If you just installed it for the first time, log out and log back in to load the extension." >&2
+    return 1
+}
+
+quit_menu() {
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        gnome-extensions disable "$UUID" >/dev/null 2>&1 || true
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+AI Fedora Control Center — Unified CLI
+
+UI Controls:
+  ai-control                      Open the top-bar popover (enables extension if off)
+  ai-control --open               Same as above
+  ai-control --quit               Disable the top-bar extension cleanly
+
+Updates, Workspace Sync & Storage Cleanup (Rust ai-control-updater):
+  ai-control check [args...]      Read-only audit of OS, drivers, apps, repos, skills & NVMe
+  ai-control update [args...]     Full system/app/workspace update + safe cleanup
+  ai-control sync                 Sync all Desktop/Workspace GitHub repos & 3-root Agent Skills
+  ai-control clean [safe|deep]    Clean app/browser/system caches, Podman & stale builds
+
+Hardware, Fans, Power, AlienFX Lights & Kernel Speed (Rust ai-control-hw):
+  ai-control status [--json]      Live temps, 4-fan RPM, CPU/GPU watts, lights & kernel metrics
+  ai-control stream               Live NDJSON telemetry stream
+  ai-control fan <1..4> ...       Control individual fan (auto | boost <pct> | rpm <n> | max)
+  ai-control auto-all | max-all   Set all fans to EC Auto or Physical Max
+  ai-control power ...            CPU PL1/PL2, GPU watts, governor, EPP, turbo, TCC ceiling
+  ai-control profile <name>       Set platform_profile (quiet|balanced|performance|...)
+  ai-control uncap | stock        Unleash max watts (195W CPU / 175W GPU) or restore stock
+  ai-control light ...            Control AlienFX RGB chassis & keyboard lights
+  ai-control optimize <action>    Kernel speed optimizer: apply | boost | trim | reset
+  ai-control ping                 Check ai-controld daemon health
+EOF
+}
+
+open_terminal_cmd() {
+    local title="$1"
+    shift
+    local term=""
+    for candidate in ghostty ptyxis gnome-terminal kitty; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            term="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$term" ]]; then
+        exec "$@"
+    fi
+    local runner='bin="$1"; shift; "$bin" "$@"; rc=$?; printf "\n--- Finished (exit %d). Press Enter to close. ---\n" "$rc"; read -r _; exit "$rc"'
+    case "$term" in
+        ghostty)        exec ghostty "--title=$title" -e bash -c "$runner" _ "$@" ;;
+        ptyxis)         exec ptyxis --new-window -- bash -c "$runner" _ "$@" ;;
+        gnome-terminal) exec gnome-terminal --title "$title" -- bash -c "$runner" _ "$@" ;;
+        kitty)          exec kitty --title "$title" -- bash -c "$runner" _ "$@" ;;
+    esac
+}
+
+cmd="${1:---open}"
+case "$cmd" in
+    -h|--help|help)
+        usage
+        ;;
+    --open|open)
+        open_menu
+        ;;
+    --quit|quit)
+        quit_menu
+        ;;
+    --terminal)
+        shift
+        open_terminal_cmd "AI Fedora Control Center" "$0" "$@"
+        ;;
+    check)
+        shift
+        exec "$UPDATER_BIN" --check --cleanup deep "$@"
+        ;;
+    update|run)
+        shift
+        exec "$UPDATER_BIN" --cleanup safe "$@"
+        ;;
+    sync)
+        shift
+        exec "$UPDATER_BIN" --only git-repos,ai-skills --cleanup none "$@"
+        ;;
+    clean)
+        shift
+        tier="${1:-deep}"
+        if [[ "$tier" == "safe" || "$tier" == "deep" || "$tier" == "aggressive" ]]; then
+            shift
+        else
+            tier="deep"
+        fi
+        if [[ "$tier" == "aggressive" ]]; then
+            exec "$UPDATER_BIN" --cleanup-only --cleanup aggressive "$@"
+        elif [[ "$tier" == "safe" ]]; then
+            exec "$UPDATER_BIN" --cleanup-only --cleanup safe "$@"
+        else
+            exec "$UPDATER_BIN" --cleanup-only --cleanup deep "$@"
+        fi
+        ;;
+    status|stream|fan|power|profile|uncap|stock|light|lights|optimize|auto-all|max-all|boost-all|bench|ping)
+        exec "$HW_BIN" "$@"
+        ;;
+    *)
+        echo "Unknown command: $cmd" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

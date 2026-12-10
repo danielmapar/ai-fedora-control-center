@@ -1,0 +1,26 @@
+[package]
+name = "ai-control-hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure Rust individual fan RPM/boost, uncapped watt/thermal, AlienFX RGB lights, and kernel speed-tuning daemon + CLI for AI Control Center"
+
+[lib]
+name = "ai_control_hardware"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-controld"
+path = "src/bin/ai-controld.rs"
+
+[[bin]]
+name = "ai-control-hw"
+path = "src/bin/ai-control-hw.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

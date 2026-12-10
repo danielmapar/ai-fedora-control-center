@@ -1,0 +1,33 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=AI Fedora Control Center
+GenericName=System Updater, Hardware & Speed Optimizer
+Comment=Keep Fedora & Workspace repos updated, control fans/power/AlienFX lights, and optimize NVMe & OS speed
+Exec=@BIN@ --open
+Icon=io.github.danielmapar.AiControl
+Terminal=false
+Categories=System;
+Keywords=fedora;update;fan;hardware;alienware;rgb;lights;optimize;cleanup;nvme;speed;
+StartupNotify=false
+Actions=update-all;unleash;optimize-speed;fans-auto;quit;
+
+[Desktop Action update-all]
+Name=Update All & Deep Clean
+Exec=@BIN@ --terminal update --cleanup deep
+
+[Desktop Action unleash]
+Name=Unleash Max Watts
+Exec=@BIN@ uncap
+
+[Desktop Action optimize-speed]
+Name=Optimize OS & NVMe Speed
+Exec=@BIN@ optimize boost
+
+[Desktop Action fans-auto]
+Name=All Fans Auto
+Exec=@BIN@ auto-all
+
+[Desktop Action quit]
+Name=Quit Top-Bar Extension
+Exec=@BIN@ --quit

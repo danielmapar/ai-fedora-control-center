@@ -1,0 +1,8 @@
+{
+  "uuid": "ai-control@danielmapar",
+  "name": "AI Fedora Control Center",
+  "description": "Unified pure-Rust Fedora workstation command center: System & Workspace Updates, Hardware Control (4-fan RPM/boost, uncapped CPU/GPU watts, AlienFX RGB lights), and NVMe Cleanup & OS Speed Optimization.",
+  "url": "https://github.com/danielmapar/ai-fedora-control-center",
+  "shell-version": ["50", "51"],
+  "version": 1
+}

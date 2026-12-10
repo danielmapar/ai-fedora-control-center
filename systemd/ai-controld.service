@@ -1,0 +1,25 @@
+[Unit]
+Description=AI Control Center — pure Rust hardware, AlienFX lighting & speed daemon
+Documentation=https://github.com/danielmapar/ai-fedora-control-center
+After=multi-user.target
+Conflicts=awccd.service ai-fan-controld.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ai-controld --socket /run/ai-control/daemon.sock --config /var/lib/ai-control/config.json --group wheel
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+RuntimeDirectory=ai-control
+RuntimeDirectoryMode=0755
+StateDirectory=ai-control
+StateDirectoryMode=0750
+
+# Minimal hardening so sysfs/hwmon/powercap/hidraw/proc-sys/NVML/fstrim writes succeed cleanly
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

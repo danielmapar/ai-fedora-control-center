@@ -1,0 +1,288 @@
+/* AI Control Center — Tab 2 (Hardware: Fans, Power & Thermals, AlienFX Lights).
+ * Every class is prefixed .ac-hw- so it composes cleanly alongside styles-core.css (.ac-).
+ */
+
+/* ---------- sub-tab bar (Fans | Power | Lights) ---------- */
+
+.ac-hw-root { spacing: 9px; }
+
+.ac-hw-subtabs {
+  spacing: 3px;
+  padding: 3px;
+  border-radius: 11px;
+  background-color: rgba(0, 0, 0, 0.24);
+}
+.ac-hw-subtab {
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 0.78em;
+  font-weight: 800;
+  color: rgba(255, 255, 255, 0.62);
+  transition-duration: 140ms;
+}
+.ac-hw-subtab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
+.ac-hw-subtab:checked {
+  color: #ffffff;
+  background-gradient-direction: horizontal;
+  background-gradient-start: #19b7d6;
+  background-gradient-end: #3b7cf5;
+}
+.ac-hw-subtab.ac-hw-sub-power:checked {
+  background-gradient-start: #f29f3d;
+  background-gradient-end: #e84e43;
+}
+.ac-hw-subtab.ac-hw-sub-lights:checked {
+  background-gradient-start: #8e5cf6;
+  background-gradient-end: #d946ef;
+}
+
+/* ---------- compact live thermal strip ---------- */
+
+.ac-hw-thermals { spacing: 7px; }
+.ac-hw-metric {
+  spacing: 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background-color: rgba(255, 255, 255, 0.045);
+}
+.ac-hw-dot { width: 7px; height: 7px; border-radius: 999px; }
+.ac-hw-dot-cpu { background-color: #38d9f5; }
+.ac-hw-dot-gpu { background-color: #57d98a; }
+.ac-hw-dot-rgb { background-color: #c084fc; }
+.ac-hw-metric-key { font-size: 0.72em; font-weight: 800; color: rgba(255, 255, 255, 0.54); }
+.ac-hw-metric-val { font-size: 0.9em; font-weight: 800; font-feature-settings: "tnum"; }
+.ac-hw-metric-sub { font-size: 0.74em; color: rgba(255, 255, 255, 0.56); font-feature-settings: "tnum"; }
+
+/* ---------- notices ---------- */
+
+.ac-hw-notice {
+  spacing: 3px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  background-color: rgba(246, 196, 83, 0.13);
+  border: 1px solid rgba(246, 196, 83, 0.25);
+}
+.ac-hw-notice-title { font-size: 0.8em; font-weight: 800; color: #ffe6ad; }
+.ac-hw-notice-text { font-size: 0.73em; color: rgba(255, 255, 255, 0.72); }
+
+/* ---------- cards ---------- */
+
+.ac-hw-pane { spacing: 9px; }
+
+.ac-hw-card {
+  spacing: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background-color: rgba(255, 255, 255, 0.045);
+}
+.ac-hw-card-head { spacing: 6px; }
+.ac-hw-card-title { font-size: 0.86em; font-weight: 800; }
+.ac-hw-card-sub {
+  font-size: 0.74em;
+  color: rgba(255, 255, 255, 0.54);
+  font-feature-settings: "tnum";
+}
+
+/* ---------- fan cards ---------- */
+
+.ac-hw-fan-top { spacing: 7px; }
+.ac-hw-fan-name { font-size: 0.88em; font-weight: 800; }
+.ac-hw-fan-rpm {
+  font-size: 1.02em;
+  font-weight: 800;
+  color: #dff8ff;
+  font-feature-settings: "tnum";
+}
+.ac-hw-fan-meta {
+  font-size: 0.72em;
+  color: rgba(255, 255, 255, 0.52);
+  font-feature-settings: "tnum";
+}
+
+.ac-hw-mode-strip {
+  spacing: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background-color: rgba(0, 0, 0, 0.24);
+}
+.ac-hw-mode-btn {
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 0.75em;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.64);
+  transition-duration: 120ms;
+}
+.ac-hw-mode-btn:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
+.ac-hw-mode-btn:checked {
+  color: #ffffff;
+  background-gradient-direction: horizontal;
+  background-gradient-start: #19b7d6;
+  background-gradient-end: #3b7cf5;
+}
+.ac-hw-mode-btn.ac-hw-mode-max:checked {
+  background-gradient-start: #f29f3d;
+  background-gradient-end: #e84e43;
+}
+.ac-hw-mode-btn.ac-hw-mode-auto:checked {
+  background-gradient-direction: none;
+  background-color: rgba(255, 255, 255, 0.18);
+}
+.ac-hw-mode-btn:insensitive { opacity: 0.4; }
+
+.ac-hw-slider-row { spacing: 7px; }
+.ac-hw-step-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  font-size: 0.9em;
+  font-weight: 800;
+  color: #ffffff;
+  background-color: rgba(255, 255, 255, 0.09);
+}
+.ac-hw-step-btn:hover { background-color: rgba(255, 255, 255, 0.18); }
+.ac-hw-step-btn:active { background-color: rgba(255, 255, 255, 0.26); }
+.ac-hw-step-btn:insensitive { opacity: 0.38; }
+
+.ac-hw-bar { height: 18px; border-radius: 9px; }
+.ac-hw-bar-slim { height: 7px; border-radius: 4px; }
+
+.ac-hw-target-row { spacing: 6px; }
+.ac-hw-target-label {
+  font-size: 0.74em;
+  font-weight: 700;
+  color: #9beaff;
+  font-feature-settings: "tnum";
+}
+.ac-hw-flag-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68em;
+  font-weight: 800;
+  color: #ffd88a;
+  background-color: rgba(246, 196, 83, 0.16);
+}
+
+/* ---------- buttons & chips ---------- */
+
+.ac-hw-btn-row { spacing: 6px; }
+.ac-hw-pill-row { spacing: 4px; }
+
+.ac-hw-btn {
+  padding: 6px 10px;
+  border-radius: 999px;
+  font-size: 0.79em;
+  font-weight: 800;
+  color: #ffffff;
+  background-color: rgba(255, 255, 255, 0.09);
+  transition-duration: 120ms;
+}
+.ac-hw-btn:hover { background-color: rgba(255, 255, 255, 0.17); }
+.ac-hw-btn:active { background-color: rgba(255, 255, 255, 0.24); }
+.ac-hw-btn:insensitive { opacity: 0.4; }
+
+.ac-hw-btn-fire {
+  background-gradient-direction: horizontal;
+  background-gradient-start: #f29f3d;
+  background-gradient-end: #e84e43;
+}
+.ac-hw-btn-fire:hover { background-gradient-start: #ffb254; background-gradient-end: #f66257; }
+
+.ac-hw-btn-rgb {
+  background-gradient-direction: horizontal;
+  background-gradient-start: #8e5cf6;
+  background-gradient-end: #d946ef;
+}
+.ac-hw-btn-rgb:hover { background-gradient-start: #a174ff; background-gradient-end: #e866fa; }
+
+.ac-hw-chip {
+  padding: 4px 7px;
+  border-radius: 8px;
+  font-size: 0.73em;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.72);
+  background-color: rgba(255, 255, 255, 0.07);
+  font-feature-settings: "tnum";
+  transition-duration: 110ms;
+}
+.ac-hw-chip:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.15); }
+.ac-hw-chip:checked {
+  color: #ffffff;
+  background-gradient-direction: horizontal;
+  background-gradient-start: #f29f3d;
+  background-gradient-end: #e84e43;
+}
+.ac-hw-chip.ac-hw-chip-cyan:checked {
+  background-gradient-start: #19b7d6;
+  background-gradient-end: #3b7cf5;
+}
+.ac-hw-chip.ac-hw-chip-rgb:checked {
+  background-gradient-start: #8e5cf6;
+  background-gradient-end: #d946ef;
+}
+.ac-hw-chip:insensitive { opacity: 0.4; }
+
+/* ---------- power rows ---------- */
+
+.ac-hw-power-row {
+  spacing: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.ac-hw-power-row:first-child { padding-top: 0; border-top-width: 0; }
+.ac-hw-power-label { font-size: 0.79em; font-weight: 700; color: rgba(255, 255, 255, 0.84); }
+.ac-hw-power-val {
+  font-size: 0.8em;
+  font-weight: 800;
+  color: #ffd59e;
+  font-feature-settings: "tnum";
+}
+
+.ac-hw-uncap {
+  spacing: 8px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(242, 159, 61, 0.25);
+  background-color: rgba(242, 159, 61, 0.08);
+}
+.ac-hw-uncap.ac-hw-uncapped-on {
+  border: 1px solid rgba(232, 78, 67, 0.5);
+  background-color: rgba(232, 78, 67, 0.15);
+}
+
+.ac-hw-sensor-chip {
+  padding: 4px 7px;
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.05);
+  font-size: 0.72em;
+  color: rgba(255, 255, 255, 0.72);
+  font-feature-settings: "tnum";
+}
+
+/* ---------- AlienFX RGB lights swatches ---------- */
+
+.ac-hw-swatch-row { spacing: 5px; }
+.ac-hw-swatch {
+  padding: 5px 6px;
+  border-radius: 9px;
+  font-size: 0.72em;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.82);
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.ac-hw-swatch:hover { background-color: rgba(255, 255, 255, 0.14); color: #ffffff; }
+.ac-hw-swatch:checked {
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+.ac-hw-swatch-inner { spacing: 5px; }
+.ac-hw-swatch-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
