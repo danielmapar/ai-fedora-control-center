@@ -179,16 +179,16 @@ install_daemon() {
     if [[ "$ENABLE_GMODE" -eq 1 ]] && command -v modinfo >/dev/null 2>&1 && modinfo alienware_wmi >/dev/null 2>&1; then
         echo 'options alienware_wmi force_gmode=1' > /etc/modprobe.d/alienware-wmi-gmode.conf
         echo "    Wrote /etc/modprobe.d/alienware-wmi-gmode.conf (force_gmode=1)"
-        if lsmod | grep -q '^alienware_wmi[[:space:]]'; then
-            if modprobe -r alienware_wmi 2>/dev/null && modprobe alienware_wmi force_gmode=1; then
-                sleep 0.4
+        if [[ -d /sys/module/alienware_wmi ]]; then
+            if modprobe -r alienware_wmi && modprobe alienware_wmi force_gmode=1; then
+                sleep 0.5
                 echo "    Live-reloaded alienware_wmi with force_gmode=1 (G-Mode jet overdrive ACTIVE, zero reboot!)"
             else
                 echo "    Warning: could not live-reload alienware_wmi now; force_gmode=1 will take effect on next reboot." >&2
             fi
         else
-            modprobe alienware_wmi force_gmode=1 2>/dev/null || true
-            sleep 0.4
+            modprobe alienware_wmi force_gmode=1 || true
+            sleep 0.5
         fi
     fi
 
@@ -198,6 +198,10 @@ install_daemon() {
 
     systemctl daemon-reload
     systemctl enable --now ai-controld.service
+    for _ in $(seq 1 50); do
+        [[ -S /run/ai-control/daemon.sock ]] && break
+        sleep 0.1
+    done
     echo "==> ai-controld.service is active!"
 }
 
