@@ -301,6 +301,8 @@ pub fn build_canonical_env(hp: &HostPaths) -> HashMap<String, String> {
     }
     env_map.insert("PATH".to_string(), merged.join(":"));
     env_map.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env_map.insert("SSH_ASKPASS".to_string(), "/bin/false".to_string());
+    env_map.insert("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string());
     env_map
 }
 

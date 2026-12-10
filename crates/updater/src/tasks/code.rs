@@ -92,6 +92,11 @@ fn batch_github_graphql_remotes(
 
     let mut targets: Vec<(String, PathBuf, String, String, String)> = Vec::new();
     for (idx, repo) in repos.iter().enumerate() {
+        // Repos with a custom per-repo `core.sshCommand` typically belong to a separate GitHub
+        // identity than `gh` CLI; let them use their own SSH key directly without polluting GraphQL.
+        if read_repo_custom_ssh_cmd(repo).is_some() {
+            continue;
+        }
         let Some((owner, name)) = parse_github_owner_repo(repo) else {
             continue;
         };
@@ -123,10 +128,14 @@ fn batch_github_graphql_remotes(
         q.push('}');
         let arg = format!("query={q}");
         let res = ctx.run(&[&gh_s, "api", "graphql", "-f", &arg], 20.0);
-        if res.code != 0 || res.stdout.trim().is_empty() {
+        // NOTE: `gh api graphql` exits 1 whenever ANY single alias in a batched query returns
+        // NOT_FOUND (e.g. a private repo belonging to a different GitHub account), even though
+        // stdout still contains HTTP 200 JSON with valid `data` for every other repository!
+        let stdout = res.stdout.trim();
+        if stdout.is_empty() || !stdout.starts_with('{') {
             return Vec::new();
         }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&res.stdout) else {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) else {
             return Vec::new();
         };
         let Some(data) = val.get("data").and_then(|v| v.as_object()) else {
@@ -183,10 +192,20 @@ fn batch_github_graphql_remotes(
     out
 }
 
-fn repo_has_custom_ssh_cmd(repo: &Path) -> bool {
-    fs::read_to_string(repo.join(".git").join("config"))
-        .map(|s| s.to_ascii_lowercase().contains("sshcommand"))
-        .unwrap_or(false)
+fn read_repo_custom_ssh_cmd(repo: &Path) -> Option<String> {
+    let txt = fs::read_to_string(repo.join(".git").join("config")).ok()?;
+    for line in txt.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("sshcommand")
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 fn run_git_remote(
@@ -196,11 +215,21 @@ fn run_git_remote(
     args: &[&str],
     timeout: f64,
 ) -> crate::sys::CmdOutput {
-    let mut argv = vec!["git", "-C", repo_s];
-    if !repo_has_custom_ssh_cmd(repo) {
-        argv.push("-c");
-        argv.push("core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10");
-    }
+    let ssh_cmd = match read_repo_custom_ssh_cmd(repo) {
+        Some(existing) => {
+            let mut s = existing;
+            if !s.contains("BatchMode=") {
+                s.push_str(" -o BatchMode=yes");
+            }
+            if !s.contains("ConnectTimeout=") {
+                s.push_str(" -o ConnectTimeout=6");
+            }
+            s
+        }
+        None => "ssh -o BatchMode=yes -o ConnectTimeout=6".to_string(),
+    };
+    let cfg_arg = format!("core.sshCommand={ssh_cmd}");
+    let mut argv = vec!["git", "-C", repo_s, "-c", &cfg_arg];
     argv.extend_from_slice(args);
     ctx.run(&argv, timeout)
 }
@@ -266,18 +295,18 @@ fn update_single_repo(
                         repo,
                         &repo_s,
                         &["ls-remote", "--symref", "origin", "HEAD", &ref_spec],
-                        30.0,
+                        10.0,
                     );
                     if res.code != 0 {
                         let low = res.stderr.to_ascii_lowercase();
-                        if low.contains("timed out") || low.contains("banner exchange") {
-                            thread::sleep(Duration::from_secs(2));
+                        if low.contains("banner exchange") {
+                            thread::sleep(Duration::from_millis(800));
                             res = run_git_remote(
                                 ctx,
                                 repo,
                                 &repo_s,
                                 &["ls-remote", "--symref", "origin", "HEAD", &ref_spec],
-                                30.0,
+                                10.0,
                             );
                         }
                     }
@@ -286,6 +315,14 @@ fn update_single_repo(
                 || ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0),
             );
             if f.code != 0 {
+                let low = f.stderr.to_ascii_lowercase();
+                if low.contains("permission denied")
+                    || low.contains("passphrase")
+                    || low.contains("sign_and_send_pubkey")
+                {
+                    let note = format!("{branch} @ {head_short} (SSH key locked; local OK)");
+                    return (label, Status::UpToDate, note, false);
+                }
                 return (
                     label,
                     Status::Failed,
@@ -514,65 +551,134 @@ pub fn task_git_repos(ctx: &RunContext) -> TaskResult {
             .with_note("No primary repos found");
     }
 
-    // In dry-run mode, run batched GitHub GraphQL AND local `git status --porcelain`
-    // across all repos SIMULTANEOUSLY via io_join so local git status finishes for free
-    // during the ~600ms HTTPS GraphQL round-trip!
-    let (gql_map, dirty_map) = if ctx.dry_run {
-        io_join(
-            || batch_github_graphql_remotes(ctx, &repos),
+    // In dry-run mode, run batched GitHub GraphQL, local `git status --porcelain`, AND
+    // custom-SSH repos concurrently so GraphQL (~2s) overlaps completely with SSH (~4s)!
+    let mut results: Vec<(String, Status, String, bool)> = if ctx.dry_run {
+        let (custom_ssh_repos, gql_candidate_repos): (Vec<&PathBuf>, Vec<&PathBuf>) = repos
+            .iter()
+            .partition(|r| read_repo_custom_ssh_cmd(r).is_some());
+        let gql_owned: Vec<PathBuf> = gql_candidate_repos.iter().map(|r| (*r).clone()).collect();
+
+        let ((gql_map, dirty_map), custom_results) = io_join(
             || {
-                let q = Mutex::new(repos.iter());
-                let out: Mutex<HashMap<PathBuf, usize>> = Mutex::new(HashMap::with_capacity(repos.len()));
-                let nt = repos.len().clamp(1, 8);
+                io_join(
+                    || batch_github_graphql_remotes(ctx, &gql_owned),
+                    || {
+                        let q = Mutex::new(gql_candidate_repos.iter().copied());
+                        let out: Mutex<HashMap<PathBuf, usize>> =
+                            Mutex::new(HashMap::with_capacity(gql_candidate_repos.len()));
+                        let nt = gql_candidate_repos.len().clamp(1, 8);
+                        thread::scope(|s| {
+                            for _ in 0..nt {
+                                let q_ref = &q;
+                                let out_ref = &out;
+                                s.spawn(move || {
+                                    loop {
+                                        let next =
+                                            q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                                        let Some(repo) = next else { break };
+                                        let repo_s = repo.to_string_lossy().to_string();
+                                        let st = ctx.run(
+                                            &["git", "-C", &repo_s, "status", "--porcelain"],
+                                            15.0,
+                                        );
+                                        let cnt = st
+                                            .stdout
+                                            .lines()
+                                            .filter(|l| !l.trim().is_empty())
+                                            .count();
+                                        out_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(repo.clone(), cnt);
+                                    }
+                                });
+                            }
+                        });
+                        out.into_inner().unwrap_or_default()
+                    },
+                )
+            },
+            || {
+                if custom_ssh_repos.is_empty() {
+                    return Vec::new();
+                }
+                let q = Mutex::new(custom_ssh_repos.iter().copied());
+                let out: Mutex<Vec<(String, Status, String, bool)>> =
+                    Mutex::new(Vec::with_capacity(custom_ssh_repos.len()));
+                let nt = custom_ssh_repos.len().clamp(1, 5);
                 thread::scope(|s| {
                     for _ in 0..nt {
                         let q_ref = &q;
                         let out_ref = &out;
                         s.spawn(move || {
-                            while let Some(repo) = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next() {
-                                let repo_s = repo.to_string_lossy().to_string();
-                                let st = ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0);
-                                let cnt = st.stdout.lines().filter(|l| !l.trim().is_empty()).count();
-                                out_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(repo.clone(), cnt);
+                            loop {
+                                let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                                let Some(repo) = next else { break };
+                                let res = update_single_repo(ctx, repo, None, None);
+                                out_ref
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(res);
                             }
                         });
                     }
                 });
                 out.into_inner().unwrap_or_default()
             },
-        )
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
+        );
 
-    let n_threads = if ctx.dry_run && gql_map.len() == repos.len() {
-        repos.len().clamp(1, 16)
+        let n_threads = if gql_map.len() == gql_candidate_repos.len() {
+            gql_candidate_repos.len().clamp(1, 16)
+        } else {
+            ctx.args.workers.clamp(1, 5)
+        };
+        let queue = Mutex::new(gql_candidate_repos.iter().copied());
+        let collected: Mutex<Vec<(String, Status, String, bool)>> =
+            Mutex::new(custom_results);
+        thread::scope(|s| {
+            for _ in 0..n_threads {
+                let q_ref = &queue;
+                let c_ref = &collected;
+                let gql_ref = &gql_map;
+                let dirty_ref = &dirty_map;
+                s.spawn(move || {
+                    loop {
+                        let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some(repo) = next else { break };
+                        let res = update_single_repo(
+                            ctx,
+                            repo,
+                            gql_ref.get(repo),
+                            dirty_ref.get(repo).copied(),
+                        );
+                        c_ref.lock().unwrap_or_else(|e| e.into_inner()).push(res);
+                    }
+                });
+            }
+        });
+        collected.into_inner().unwrap_or_default()
     } else {
-        ctx.args.workers.clamp(1, 5)
+        let n_threads = ctx.args.workers.clamp(1, 5);
+        let queue = Mutex::new(repos.iter());
+        let collected: Mutex<Vec<(String, Status, String, bool)>> =
+            Mutex::new(Vec::with_capacity(repos.len()));
+        thread::scope(|s| {
+            for _ in 0..n_threads {
+                let q_ref = &queue;
+                let c_ref = &collected;
+                s.spawn(move || {
+                    loop {
+                        let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some(repo) = next else { break };
+                        let res = update_single_repo(ctx, repo, None, None);
+                        c_ref.lock().unwrap_or_else(|e| e.into_inner()).push(res);
+                    }
+                });
+            }
+        });
+        collected.into_inner().unwrap_or_default()
     };
-    let queue = Mutex::new(repos.iter());
-    let collected: Mutex<Vec<(String, Status, String, bool)>> =
-        Mutex::new(Vec::with_capacity(repos.len()));
-    thread::scope(|s| {
-        for _ in 0..n_threads {
-            let q_ref = &queue;
-            let c_ref = &collected;
-            let gql_ref = &gql_map;
-            let dirty_ref = &dirty_map;
-            s.spawn(move || {
-                while let Some(repo) = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next() {
-                    let res = update_single_repo(
-                        ctx,
-                        repo,
-                        gql_ref.get(repo),
-                        dirty_ref.get(repo).copied(),
-                    );
-                    c_ref.lock().unwrap_or_else(|e| e.into_inner()).push(res);
-                }
-            });
-        }
-    });
-    let mut results = collected.into_inner().unwrap_or_default();
     results.sort_by(|a, b| a.0.cmp(&b.0));
 
     let updated = results.iter().filter(|r| r.1 == Status::Updated).count();

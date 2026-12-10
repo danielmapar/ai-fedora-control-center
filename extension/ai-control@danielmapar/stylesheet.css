@@ -555,6 +555,60 @@
   background-color: rgba(246, 196, 83, 0.16);
 }
 
+.ac-hw-apply-btn {
+  padding: 3px 10px;
+  border-radius: 7px;
+  font-size: 0.72em;
+  font-weight: 800;
+  color: #ffffff;
+  background-gradient-direction: horizontal;
+  background-gradient-start: #19b7d6;
+  background-gradient-end: #3b7cf5;
+  transition-duration: 120ms;
+}
+.ac-hw-apply-btn:hover { background-gradient-start: #28cbf0; background-gradient-end: #5290ff; }
+.ac-hw-apply-btn:insensitive { opacity: 0.4; }
+.ac-hw-apply-btn.ac-hw-apply-done {
+  background-gradient-start: #1fbf75;
+  background-gradient-end: #169c60;
+}
+
+.ac-hw-feedback {
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 0.74em;
+  font-weight: 700;
+  color: #bdf7d5;
+  background-color: rgba(34, 211, 138, 0.14);
+  border: 1px solid rgba(34, 211, 138, 0.28);
+}
+
+.ac-hw-guard-card {
+  border: 1px solid rgba(25, 183, 214, 0.22);
+  background-color: rgba(25, 183, 214, 0.06);
+}
+.ac-hw-guard-card.ac-hw-guard-clamping {
+  border: 1px solid rgba(242, 159, 61, 0.48);
+  background-color: rgba(242, 159, 61, 0.13);
+}
+.ac-hw-guard-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7em;
+  font-weight: 800;
+  color: rgba(255, 255, 255, 0.65);
+  background-color: rgba(255, 255, 255, 0.08);
+  font-feature-settings: "tnum";
+}
+.ac-hw-guard-badge-ok {
+  color: #9beaff;
+  background-color: rgba(25, 183, 214, 0.2);
+}
+.ac-hw-guard-badge-hot {
+  color: #ffe2a8;
+  background-color: rgba(232, 78, 67, 0.34);
+}
+
 /* ---------- buttons & chips ---------- */
 
 .ac-hw-btn-row { spacing: 6px; }
@@ -611,6 +665,10 @@
 .ac-hw-chip.ac-hw-chip-rgb:checked {
   background-gradient-start: #8e5cf6;
   background-gradient-end: #d946ef;
+}
+.ac-hw-chip.ac-hw-chip-muted:checked {
+  background-gradient-direction: none;
+  background-color: rgba(255, 255, 255, 0.2);
 }
 .ac-hw-chip:insensitive { opacity: 0.4; }
 

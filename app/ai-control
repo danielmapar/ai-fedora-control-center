@@ -63,7 +63,8 @@ Hardware, Fans, Power, AlienFX Lights & Kernel Speed (Rust ai-control-hw):
   ai-control status [--json]      Live temps, 4-fan RPM, CPU/GPU watts, lights & kernel metrics
   ai-control stream               Live NDJSON telemetry stream
   ai-control fan <1..4> ...       Control individual fan (auto | boost <pct> | rpm <n> | max)
-  ai-control auto-all | max-all   Set all fans to EC Auto or Physical Max
+  ai-control auto-all | max-all   Set all fans to EC Auto or Physical Max (G-Mode)
+  ai-control temp-cap <C|off>     Hard thermal ceiling guard (e.g. 70°C via RAPL+Turbo+Fans)
   ai-control power ...            CPU PL1/PL2, GPU watts, governor, EPP, turbo, TCC ceiling
   ai-control profile <name>       Set platform_profile (quiet|balanced|performance|...)
   ai-control uncap | stock        Unleash max watts (195W CPU / 175W GPU) or restore stock
@@ -138,7 +139,7 @@ case "$cmd" in
             exec "$UPDATER_BIN" --cleanup-only --cleanup deep "$@"
         fi
         ;;
-    status|stream|fan|power|profile|uncap|stock|light|lights|optimize|auto-all|max-all|boost-all|bench|ping)
+    status|stream|fan|power|profile|temp-cap|uncap|stock|light|lights|optimize|auto-all|max-all|boost-all|bench|ping)
         exec "$HW_BIN" "$@"
         ;;
     *)

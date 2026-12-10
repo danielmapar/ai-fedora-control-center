@@ -7,7 +7,7 @@
 #   ./install.sh --all            Build & install user side, then invoke sudo for --daemon
 #   ./install.sh --skip-build     Reuse existing target/release binaries
 #   ./install.sh --no-desktop-link Skip ~/Desktop/update.py symlink
-#   ./install.sh --enable-gmode   (with --daemon) Enable alienware_wmi G-Mode kernel modprobe option
+#   ./install.sh --no-gmode        (with --daemon) Skip alienware_wmi force_gmode=1 live reload
 
 set -euo pipefail
 
@@ -18,7 +18,7 @@ APP_ID="io.github.danielmapar.AiControl"
 MODE="user"
 SKIP_BUILD=0
 DESKTOP_LINK=1
-ENABLE_GMODE=0
+ENABLE_GMODE=1
 
 for arg in "$@"; do
     case "$arg" in
@@ -28,6 +28,7 @@ for arg in "$@"; do
         --skip-build) SKIP_BUILD=1 ;;
         --no-desktop-link) DESKTOP_LINK=0 ;;
         --enable-gmode) ENABLE_GMODE=1 ;;
+        --no-gmode) ENABLE_GMODE=0 ;;
         -h|--help)
             sed -n '2,12p' "$0" | sed 's/^# \?//'
             exit 0
@@ -167,21 +168,33 @@ install_daemon() {
     fi
 
     echo "==> Installing root hardware & optimization daemon (/usr/local/bin/ai-controld)..."
-    install -d -m 0755 /usr/local/bin /var/lib/ai-control /run/ai-control
-    install -m 0755 "$daemon_bin" /usr/local/bin/ai-controld
-    install -m 0644 "$ROOT/systemd/ai-controld.service" /etc/systemd/system/ai-controld.service
-
-    # Stop conflicting vendor/legacy fan daemons cleanly
+    # Stop existing daemons first so alienware_wmi can reload cleanly and binary upgrades safely
+    systemctl stop ai-controld.service >/dev/null 2>&1 || true
     for conflict in awccd.service ai-fan-control.service ai-system-hwmond.service; do
         if systemctl list-unit-files "$conflict" >/dev/null 2>&1; then
             systemctl disable --now "$conflict" >/dev/null 2>&1 || true
         fi
     done
 
-    if [[ "$ENABLE_GMODE" -eq 1 ]]; then
+    if [[ "$ENABLE_GMODE" -eq 1 ]] && command -v modinfo >/dev/null 2>&1 && modinfo alienware_wmi >/dev/null 2>&1; then
         echo 'options alienware_wmi force_gmode=1' > /etc/modprobe.d/alienware-wmi-gmode.conf
-        echo "    Wrote /etc/modprobe.d/alienware-wmi-gmode.conf"
+        echo "    Wrote /etc/modprobe.d/alienware-wmi-gmode.conf (force_gmode=1)"
+        if lsmod | grep -q '^alienware_wmi[[:space:]]'; then
+            if modprobe -r alienware_wmi 2>/dev/null && modprobe alienware_wmi force_gmode=1; then
+                sleep 0.4
+                echo "    Live-reloaded alienware_wmi with force_gmode=1 (G-Mode jet overdrive ACTIVE, zero reboot!)"
+            else
+                echo "    Warning: could not live-reload alienware_wmi now; force_gmode=1 will take effect on next reboot." >&2
+            fi
+        else
+            modprobe alienware_wmi force_gmode=1 2>/dev/null || true
+            sleep 0.4
+        fi
     fi
+
+    install -d -m 0755 /usr/local/bin /var/lib/ai-control /run/ai-control
+    install -m 0755 "$daemon_bin" /usr/local/bin/ai-controld
+    install -m 0644 "$ROOT/systemd/ai-controld.service" /etc/systemd/system/ai-controld.service
 
     systemctl daemon-reload
     systemctl enable --now ai-controld.service
@@ -198,8 +211,8 @@ case "$MODE" in
     all)
         install_user
         echo "==> Elevating for root hardware daemon installation..."
-        if [[ "$ENABLE_GMODE" -eq 1 ]]; then
-            sudo "$0" --daemon --enable-gmode
+        if [[ "$ENABLE_GMODE" -eq 0 ]]; then
+            sudo "$0" --daemon --no-gmode
         else
             sudo "$0" --daemon
         fi

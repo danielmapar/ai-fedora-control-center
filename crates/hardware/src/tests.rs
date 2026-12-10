@@ -224,6 +224,8 @@ impl TempFixture {
             pci_devices: pci,
             awcc_socket: root.join("run/awcc.sock"),
             legacy_fan_socket: root.join("run/legacy_fan.sock"),
+            gmode_param: root.join("mod/force_gmode"),
+            gmode_modprobe_conf: root.join("etc/modprobe.d/alienware-wmi-gmode.conf"),
             proc_roots: ProcRoots {
                 proc_root,
                 sys_block,
@@ -535,4 +537,106 @@ fn unix_socket_ipc_and_fast_shutdown() {
     }
     srv_thread.join().unwrap();
     assert!(t0.elapsed() < Duration::from_millis(250));
+}
+
+#[test]
+fn thermal_guard_enforces_70c_ceiling_and_releases_cleanly() {
+    let fx = TempFixture::new("thermal_guard");
+    fs::create_dir_all(fx.root.join("etc/modprobe.d")).unwrap();
+    write(
+        &fx.sysfs.gmode_modprobe_conf,
+        "options alienware_wmi force_gmode=1\n",
+    );
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+
+    // Push CPU temp above 70°C and lock Thermal Guard at 70°C
+    fx.write_rel("hwmon/hwmon10/temp1_input", "71500");
+    let hot = eng.handle_request(Request::SetTempCap {
+        max_temp_c: Some(70),
+    });
+    assert!(hot.ok, "unexpected error: {:?}", hot.error);
+    assert_eq!(hot.power.max_temp_c, Some(70));
+    assert!(hot.power.thermal_guard_active);
+    assert!(hot.power.gmode_ready);
+    assert!(hot.power.gmode_active);
+    assert_eq!(fx.read("acpi/platform_profile"), "performance");
+    assert_eq!(fx.read("cpu/intel_pstate/no_turbo"), "1");
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+        "18000000"
+    );
+    assert_eq!(
+        fx.read("powercap/intel-rapl-mmio:0/constraint_1_power_limit_uw"),
+        "22000000"
+    );
+    for i in 1..=4 {
+        assert_eq!(fx.read(&format!("hwmon/hwmon4/fan{i}_boost")), "255");
+    }
+
+    // Cool down well below hysteresis threshold (<= 62°C) -> guard releases cleanly
+    fx.write_rel("hwmon/hwmon10/temp1_input", "56000");
+    let cool = eng.tick(false);
+    assert!(!cool.power.thermal_guard_active);
+    assert!(!cool.power.gmode_active);
+    assert_eq!(fx.read("acpi/platform_profile"), "balanced-performance");
+    assert_eq!(fx.read("cpu/intel_pstate/no_turbo"), "0");
+    for i in 1..=4 {
+        assert_eq!(fx.read(&format!("hwmon/hwmon4/fan{i}_boost")), "0");
+    }
+
+    // Disabling Thermal Guard clears max_temp_c
+    let off = eng.handle_request(Request::SetTempCap { max_temp_c: None });
+    assert!(off.ok);
+    assert_eq!(off.power.max_temp_c, None);
+}
+
+#[test]
+fn gmode_engages_on_all_max_and_releases_for_individual_fan_control() {
+    let fx = TempFixture::new("gmode_fans");
+    fs::create_dir_all(fx.root.join("etc/modprobe.d")).unwrap();
+    write(
+        &fx.sysfs.gmode_modprobe_conf,
+        "options alienware_wmi force_gmode=1\n",
+    );
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+
+    let max_snap = eng.handle_request(Request::SetAllFans {
+        mode: FanMode::Max,
+        boost_raw: None,
+        boost_pct: None,
+        target_rpm: None,
+    });
+    assert!(max_snap.ok);
+    assert!(max_snap.power.gmode_ready);
+    assert!(max_snap.power.gmode_active);
+    assert_eq!(fx.read("acpi/platform_profile"), "performance");
+    for i in 1..=4 {
+        assert_eq!(fx.read(&format!("hwmon/hwmon4/fan{i}_boost")), "255");
+    }
+
+    // Switching Fan 1 to individual Boost must exit G-Mode (`performance`) so Dell EC honors fanN_boost
+    let ind_snap = eng.handle_request(Request::SetFan {
+        fan: 1,
+        mode: FanMode::Boost,
+        boost_raw: None,
+        boost_pct: Some(60),
+        target_rpm: None,
+    });
+    assert!(ind_snap.ok);
+    assert!(!ind_snap.power.gmode_active);
+    assert_eq!(fx.read("acpi/platform_profile"), "balanced-performance");
+    assert_eq!(fx.read("hwmon/hwmon4/fan1_boost"), "153");
+
+    let auto_snap = eng.handle_request(Request::SetAllFans {
+        mode: FanMode::Auto,
+        boost_raw: None,
+        boost_pct: None,
+        target_rpm: None,
+    });
+    assert!(auto_snap.ok);
+    assert!(!auto_snap.power.gmode_active);
+    assert_eq!(fx.read("acpi/platform_profile"), "balanced-performance");
+    for i in 1..=4 {
+        assert_eq!(fx.read(&format!("hwmon/hwmon4/fan{i}_boost")), "0");
+    }
 }

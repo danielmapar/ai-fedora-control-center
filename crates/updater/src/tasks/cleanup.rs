@@ -1487,7 +1487,9 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
                 let out_ref = &out;
                 let cand_fn = &is_deep_wt_candidate;
                 s.spawn(move || {
-                    while let Some(repo) = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next() {
+                    loop {
+                        let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some(repo) = next else { break };
                         // Fast zero-spawn check: skip git worktree list if .git/worktrees doesn't exist!
                         let wt_dir = repo.join(".git").join("worktrees");
                         if !wt_dir.is_dir() {

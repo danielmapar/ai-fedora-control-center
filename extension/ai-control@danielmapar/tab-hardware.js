@@ -24,6 +24,14 @@ const FAN_MODES = [
     {key: 'max', label: 'MAX', cls: 'ac-hw-mode-max'},
 ];
 
+const TEMP_GUARD_PRESETS = [
+    {val: 65, label: '65°C'},
+    {val: 70, label: '70°C'},
+    {val: 75, label: '75°C'},
+    {val: 80, label: '80°C'},
+    {val: null, label: 'Off'},
+];
+
 const SUB_TABS = [
     {key: 'fans', label: 'Fans', cls: ''},
     {key: 'power', label: 'Power', cls: 'ac-hw-sub-power'},
@@ -267,6 +275,7 @@ const HwDragBar = GObject.registerClass({
 // ---------------------------------------------------------------------------------------------
 
 export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
+    let destroyed = false;
     let subTab = 'fans';
     let lastSnap = null;
     let fanSig = '';
@@ -309,13 +318,54 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
     noticeBox.add_child(noticeText);
     actor.add_child(noticeBox);
 
-    const runHwCmd = args => Promise.resolve(rawRunHwCmd(args)).catch(err => {
-        if (err) {
+    const runHwCmd = args => Promise.resolve(rawRunHwCmd(args)).then(res => {
+        if (destroyed)
+            return res;
+        if (res && typeof res === 'object') {
+            if (res.ok === false && res.error) {
+                noticeBox.visible = true;
+                noticeTitle.text = 'Hardware command rejected';
+                noticeText.text = `${res.error}`.slice(0, 180);
+            } else if (res.last_action_note) {
+                showFeedback(res.last_action_note);
+            }
+        }
+        return res;
+    }).catch(err => {
+        if (!destroyed && err) {
             noticeBox.visible = true;
             noticeTitle.text = 'Hardware command failed';
             noticeText.text = `${err?.message || err}`.slice(0, 180);
         }
     });
+
+    // Inline confirmation banner inside Hardware tab (instant proof that fan/temp commands applied)
+    let feedbackTimerId = 0;
+    const feedbackBar = new St.Label({
+        text: '',
+        style_class: 'ac-hw-feedback',
+        visible: false,
+        x_expand: true,
+    });
+    feedbackBar.clutter_text.line_wrap = true;
+    actor.add_child(feedbackBar);
+
+    const showFeedback = msg => {
+        if (destroyed || !msg)
+            return;
+        feedbackBar.text = `✓ ${msg}`;
+        feedbackBar.visible = true;
+        if (feedbackTimerId) {
+            GLib.source_remove(feedbackTimerId);
+            feedbackTimerId = 0;
+        }
+        feedbackTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 4, () => {
+            feedbackTimerId = 0;
+            if (!destroyed)
+                feedbackBar.visible = false;
+            return GLib.SOURCE_REMOVE;
+        });
+    };
 
     // 3. Sub-tab switcher: Fans | Power | Lights
     const subBar = new St.BoxLayout({style_class: 'ac-hw-subtabs', x_expand: true});
@@ -348,16 +398,84 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
     actor.add_child(subBar);
 
     // =========================================================================================
-    // Sub-tab A: Individual Fans
+    // Sub-tab A: Individual Fans + Hard Max Temp Guard
     // =========================================================================================
     const fansPane = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-pane'});
     panes.fans = fansPane;
 
+    // Max Temp Guard card (enforces <= 70°C hard ceiling via RAPL + Turbo + G-Mode fans)
+    const guardCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card ac-hw-guard-card'});
+    const guardHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+    guardHead.add_child(new St.Label({text: 'Max Temp Guard', style_class: 'ac-hw-card-title', x_expand: true, y_align: ALIGN.CENTER}));
+    const guardBadge = new St.Label({text: 'Off', style_class: 'ac-hw-guard-badge', y_align: ALIGN.CENTER});
+    guardHead.add_child(guardBadge);
+    guardCard.add_child(guardHead);
+
+    const guardRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
+    const guardBtns = new Map();
+    let pendingTempCap = undefined;
+    let pendingTempCapUntilMs = 0;
+    for (const preset of TEMP_GUARD_PRESETS) {
+        const key = preset.val === null ? 'off' : String(preset.val);
+        const btn = new St.Button({
+            label: preset.label,
+            style_class: `ac-hw-chip ${preset.val === null ? 'ac-hw-chip-muted' : 'ac-hw-chip-cyan'}`,
+            toggle_mode: true,
+            x_expand: true,
+            can_focus: true,
+            accessible_name: `Max Temp Guard ${preset.label}`,
+        });
+        btn.connect('clicked', () => {
+            pendingTempCap = preset.val;
+            pendingTempCapUntilMs = Date.now() + 1500;
+            for (const [k, b] of guardBtns)
+                b.checked = k === key;
+            guardBadge.text = preset.val === null ? 'Off' : `≤ ${preset.val}°C Armed`;
+            showFeedback(preset.val === null ? 'Thermal Guard disabled' : `Applying <= ${preset.val}°C Thermal Guard…`);
+            runHwCmd(['temp-cap', key]);
+        });
+        guardRow.add_child(btn);
+        guardBtns.set(key, btn);
+    }
+    guardCard.add_child(guardRow);
+    const guardNoteLbl = new St.Label({
+        text: 'Locks CPU/GPU <= ceiling using RAPL, Turbo cut & G-Mode fan blast',
+        style_class: 'ac-hw-card-sub',
+    });
+    guardNoteLbl.clutter_text.line_wrap = true;
+    guardCard.add_child(guardNoteLbl);
+    fansPane.add_child(guardCard);
+
     const masterRow = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
     const allAutoBtn = new St.Button({label: 'All Auto', style_class: 'ac-hw-btn', x_expand: true, can_focus: true});
-    allAutoBtn.connect('clicked', () => runHwCmd(['auto-all']));
-    const allMaxBtn = new St.Button({label: 'All MAX (255)', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
-    allMaxBtn.connect('clicked', () => runHwCmd(['max-all']));
+    allAutoBtn.connect('clicked', () => {
+        const until = Date.now() + 1500;
+        for (const entry of fanCards.values()) {
+            entry.pendingMode = 'auto';
+            entry.pendingUntilMs = until;
+            for (const [mk, b] of entry.modeBtns)
+                b.checked = mk === 'auto';
+            entry.ctrlWrap.visible = false;
+            entry.slimBar.visible = true;
+        }
+        showFeedback('Applying All Auto (EC control)…');
+        runHwCmd(['auto-all']);
+    });
+    const allMaxBtn = new St.Button({label: 'All MAX (G-Mode)', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
+    allMaxBtn.connect('clicked', () => {
+        const until = Date.now() + 1500;
+        for (const entry of fanCards.values()) {
+            entry.pendingMode = 'max';
+            entry.pendingUntilMs = until;
+            for (const [mk, b] of entry.modeBtns)
+                b.checked = mk === 'max';
+            entry.ctrlWrap.visible = false;
+            entry.slimBar.visible = true;
+            entry.slimBar.setValues(1.0, null, 'fire');
+        }
+        showFeedback('Engaging All MAX (G-Mode blast)…');
+        runHwCmd(['max-all']);
+    });
     masterRow.add_child(allAutoBtn);
     masterRow.add_child(allMaxBtn);
     fansPane.add_child(masterRow);
@@ -389,6 +507,69 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
 
         const modeStrip = new St.BoxLayout({style_class: 'ac-hw-mode-strip', x_expand: true});
         const modeBtns = new Map();
+        const slimBar = new HwDragBar({interactive: false, palette: 'cyan'});
+        const ctrlWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-target-row', visible: false});
+        const sliderRow = new St.BoxLayout({style_class: 'ac-hw-slider-row', x_expand: true, y_align: ALIGN.CENTER});
+        const minusBtn = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Decrease ${fan.label}`});
+        const plusBtn = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Increase ${fan.label}`});
+        const targetLbl = new St.Label({text: '', style_class: 'ac-hw-target-label', x_expand: true, y_align: ALIGN.CENTER});
+        const flagChip = new St.Label({text: '', style_class: 'ac-hw-flag-chip', visible: false, y_align: ALIGN.CENTER});
+        const applyBtn = new St.Button({
+            label: 'Apply',
+            style_class: 'ac-hw-apply-btn',
+            can_focus: true,
+            y_align: ALIGN.CENTER,
+            accessible_name: `Apply ${fan.label}`,
+        });
+
+        let applyFlashTimerId = 0;
+        const flashApplied = () => {
+            if (destroyed)
+                return;
+            applyBtn.label = '✓ Set';
+            applyBtn.add_style_class_name('ac-hw-apply-done');
+            if (applyFlashTimerId) {
+                GLib.source_remove(applyFlashTimerId);
+                applyFlashTimerId = 0;
+            }
+            applyFlashTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1200, () => {
+                applyFlashTimerId = 0;
+                if (!destroyed) {
+                    applyBtn.label = 'Apply';
+                    applyBtn.remove_style_class_name('ac-hw-apply-done');
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+
+        const commitDraft = (entry, modeOverride = null) => {
+            const f = entry.lastFan;
+            if (!f)
+                return;
+            const m = modeOverride ?? entry.pendingMode ?? f.mode;
+            entry.pendingMode = m;
+            entry.pendingUntilMs = Date.now() + 1500;
+            if (m === 'boost') {
+                const raw = clamp(Math.round(entry.draftBoostRaw ?? f.target_boost_raw ?? f.boost_raw ?? 128), 0, 255);
+                entry.draftBoostRaw = raw;
+                targetLbl.text = `Boost ${Math.round(raw * 100 / 255)}% (${raw}/255)`;
+                flashApplied();
+                showFeedback(`Applying ${f.label} -> Boost ${Math.round(raw * 100 / 255)}%…`);
+                runHwCmd(['fan', String(idx), 'boost', String(raw), '--raw']);
+            } else if (m === 'rpm') {
+                const maxRpm = fanPeakMax(f) + 400;
+                const rpm = clamp(Math.round((entry.draftTargetRpm ?? f.target_rpm ?? f.rpm ?? 4000) / 50) * 50, 0, maxRpm);
+                entry.draftTargetRpm = rpm;
+                targetLbl.text = `Target ${rpm} RPM (max ~${fanPeakMax(f)})`;
+                flashApplied();
+                showFeedback(`Applying ${f.label} -> ${rpm} RPM…`);
+                runHwCmd(['fan', String(idx), 'rpm', String(rpm)]);
+            } else if (m === 'auto' || m === 'max') {
+                showFeedback(`Applying ${f.label} -> ${m.toUpperCase()}…`);
+                runHwCmd(['fan', String(idx), m]);
+            }
+        };
+
         for (const m of FAN_MODES) {
             const btn = new St.Button({
                 label: m.label,
@@ -401,78 +582,108 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             btn.connect('clicked', () => {
                 const entry = fanCards.get(idx);
                 const f = entry?.lastFan;
-                if (!f)
+                if (!entry || !f)
                     return;
+                entry.pendingMode = m.key;
+                entry.pendingUntilMs = Date.now() + 1500;
+                for (const [mk, b] of modeBtns)
+                    b.checked = mk === m.key;
                 if (m.key === 'auto' || m.key === 'max') {
-                    runHwCmd(['fan', String(idx), m.key]);
+                    ctrlWrap.visible = false;
+                    slimBar.visible = true;
+                    if (m.key === 'max')
+                        slimBar.setValues(1.0, null, 'fire');
+                    commitDraft(entry, m.key);
                 } else if (m.key === 'boost') {
-                    runHwCmd(['fan', String(idx), 'boost', String(f.boost_pct > 0 ? f.boost_pct : 50)]);
+                    ctrlWrap.visible = true;
+                    slimBar.visible = false;
+                    const raw = (f.boost_raw > 0 ? f.boost_raw : 179); // default 70% when toggling Boost
+                    entry.draftBoostRaw = raw;
+                    dragBar.setValues(raw / 255, null, 'cyan');
+                    commitDraft(entry, 'boost');
                 } else if (m.key === 'rpm') {
-                    const cur = f.target_rpm > 0 ? f.target_rpm : Math.max(2500, Math.round((f.rpm || 3500) / 100) * 100);
-                    runHwCmd(['fan', String(idx), 'rpm', String(cur)]);
+                    ctrlWrap.visible = true;
+                    slimBar.visible = false;
+                    const cur = f.target_rpm > 0 ? f.target_rpm : Math.max(3500, Math.round((f.rpm || 4000) / 100) * 100);
+                    entry.draftTargetRpm = cur;
+                    const maxRpm = fanPeakMax(f) + 400;
+                    dragBar.setValues(clamp(cur / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
+                    commitDraft(entry, 'rpm');
                 }
+                scheduleFit?.();
             });
             modeStrip.add_child(btn);
             modeBtns.set(m.key, btn);
         }
         card.add_child(modeStrip);
-
-        const slimBar = new HwDragBar({interactive: false, palette: 'cyan'});
         card.add_child(slimBar);
-
-        const ctrlWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-target-row', visible: false});
-        const sliderRow = new St.BoxLayout({style_class: 'ac-hw-slider-row', x_expand: true, y_align: ALIGN.CENTER});
-        const minusBtn = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Decrease ${fan.label}`});
-        const plusBtn = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Increase ${fan.label}`});
-        const targetLbl = new St.Label({text: '', style_class: 'ac-hw-target-label', x_expand: true, y_align: ALIGN.CENTER});
-        const flagChip = new St.Label({text: '', style_class: 'ac-hw-flag-chip', visible: false, y_align: ALIGN.CENTER});
 
         const dragBar = new HwDragBar({
             interactive: true,
             palette: 'cyan',
             onPreview: frac => {
-                const f = fanCards.get(idx)?.lastFan;
-                if (!f)
+                const entry = fanCards.get(idx);
+                const f = entry?.lastFan;
+                if (!entry || !f)
                     return;
-                if (f.mode === 'boost') {
-                    targetLbl.text = `Boost ${Math.round(frac * 100)}% (${Math.round(frac * 255)}/255)`;
-                } else if (f.mode === 'rpm') {
+                const mode = entry.pendingMode ?? f.mode;
+                if (mode === 'boost') {
+                    const raw = clamp(Math.round(frac * 255), 0, 255);
+                    entry.draftBoostRaw = raw;
+                    targetLbl.text = `Boost ${Math.round(frac * 100)}% (${raw}/255)`;
+                } else if (mode === 'rpm') {
                     const maxRpm = fanPeakMax(f) + 400;
-                    targetLbl.text = `Target ${Math.round((frac * maxRpm) / 100) * 100} RPM`;
+                    const rpm = clamp(Math.round((frac * maxRpm) / 100) * 100, 0, maxRpm);
+                    entry.draftTargetRpm = rpm;
+                    targetLbl.text = `Target ${rpm} RPM`;
                 }
             },
             onCommit: frac => {
-                const f = fanCards.get(idx)?.lastFan;
-                if (!f)
+                const entry = fanCards.get(idx);
+                const f = entry?.lastFan;
+                if (!entry || !f)
                     return;
-                if (f.mode === 'boost') {
-                    runHwCmd(['fan', String(idx), 'boost', String(clamp(Math.round(frac * 255), 0, 255)), '--raw']);
-                } else if (f.mode === 'rpm') {
+                const mode = entry.pendingMode ?? f.mode;
+                if (mode === 'boost') {
+                    entry.draftBoostRaw = clamp(Math.round(frac * 255), 0, 255);
+                    commitDraft(entry, 'boost');
+                } else if (mode === 'rpm') {
                     const maxRpm = fanPeakMax(f) + 400;
-                    const target = clamp(Math.round((frac * maxRpm) / 100) * 100, 0, maxRpm);
-                    runHwCmd(['fan', String(idx), 'rpm', String(target)]);
+                    entry.draftTargetRpm = clamp(Math.round((frac * maxRpm) / 100) * 100, 0, maxRpm);
+                    commitDraft(entry, 'rpm');
                 }
             },
         });
 
         const stepFan = dir => {
-            const f = fanCards.get(idx)?.lastFan;
-            if (!f)
+            const entry = fanCards.get(idx);
+            const f = entry?.lastFan;
+            if (!entry || !f)
                 return;
-            if (f.mode === 'boost') {
-                const nextPct = clamp((f.boost_pct ?? 0) + dir * 5, 0, 100);
-                targetLbl.text = `Boost ${nextPct}% (${Math.round(nextPct * 255 / 100)}/255)`;
-                runHwCmd(['fan', String(idx), 'boost', String(nextPct)]);
-            } else if (f.mode === 'rpm') {
+            const mode = entry.pendingMode ?? f.mode;
+            if (mode === 'boost') {
+                const baseRaw = entry.draftBoostRaw ?? f.target_boost_raw ?? f.boost_raw ?? 0;
+                const nextPct = clamp(Math.round(baseRaw * 100 / 255) + dir * 5, 0, 100);
+                const nextRaw = clamp(Math.round(nextPct * 255 / 100), 0, 255);
+                entry.draftBoostRaw = nextRaw;
+                dragBar.setValues(nextRaw / 255, null, 'cyan');
+                commitDraft(entry, 'boost');
+            } else if (mode === 'rpm') {
                 const maxRpm = fanPeakMax(f) + 400;
-                const cur = f.target_rpm || f.rpm || 3000;
+                const cur = entry.draftTargetRpm ?? f.target_rpm ?? f.rpm ?? 3500;
                 const nextRpm = clamp(Math.round((cur + dir * 250) / 50) * 50, 0, maxRpm);
-                targetLbl.text = `Target ${nextRpm} RPM`;
-                runHwCmd(['fan', String(idx), 'rpm', String(nextRpm)]);
+                entry.draftTargetRpm = nextRpm;
+                dragBar.setValues(clamp(nextRpm / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
+                commitDraft(entry, 'rpm');
             }
         };
         minusBtn.connect('clicked', () => stepFan(-1));
         plusBtn.connect('clicked', () => stepFan(+1));
+        applyBtn.connect('clicked', () => {
+            const entry = fanCards.get(idx);
+            if (entry)
+                commitDraft(entry);
+        });
 
         sliderRow.add_child(minusBtn);
         sliderRow.add_child(dragBar);
@@ -482,12 +693,24 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         const targetRow = new St.BoxLayout({style_class: 'ac-hw-target-row', x_expand: true, y_align: ALIGN.CENTER});
         targetRow.add_child(targetLbl);
         targetRow.add_child(flagChip);
+        targetRow.add_child(applyBtn);
         ctrlWrap.add_child(targetRow);
         card.add_child(ctrlWrap);
 
         return {
             index: idx, card, nameLbl, rpmLbl, metaLbl, modeBtns, slimBar,
-            ctrlWrap, minusBtn, plusBtn, dragBar, targetLbl, flagChip, lastFan: fan,
+            ctrlWrap, minusBtn, plusBtn, dragBar, targetLbl, flagChip, applyBtn,
+            lastFan: fan,
+            pendingMode: null,
+            pendingUntilMs: 0,
+            draftBoostRaw: fan.target_boost_raw ?? fan.boost_raw ?? 0,
+            draftTargetRpm: fan.target_rpm ?? fan.rpm ?? 3500,
+            destroyTimer() {
+                if (applyFlashTimerId) {
+                    GLib.source_remove(applyFlashTimerId);
+                    applyFlashTimerId = 0;
+                }
+            },
         };
     };
 
@@ -830,7 +1053,10 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         gpuPill.vLbl.text = fmtTemp(snap.gpu_temp_c);
         gpuPill.sLbl.text = fmtWatts(snap.power?.gpu_watts_live);
 
-        // Notice banner
+        // Notice banner (conflicts / read-only / G-Mode hint when MAX requested without force_gmode)
+        const pwr = snap.power ?? {};
+        const fans = Array.isArray(snap.fans) ? snap.fans : [];
+        const anyFanMax = fans.some(f => f.mode === 'max');
         const conflicts = Array.isArray(snap.conflicts) ? snap.conflicts : [];
         if (conflicts.length > 0) {
             noticeBox.visible = true;
@@ -840,17 +1066,55 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             noticeBox.visible = true;
             noticeTitle.text = 'Read-only preview (ai-controld stopped)';
             noticeText.text = 'Run `sudo ./install.sh --daemon` once to enable passwordless hardware, lights & speed control.';
+        } else if (pwr.gmode_ready === false && anyFanMax) {
+            noticeBox.visible = true;
+            noticeTitle.text = 'Enable G-Mode for full jet-engine MAX RPM';
+            noticeText.text = 'Run `sudo ./install.sh --daemon` once to reload alienware_wmi with force_gmode=1 (zero reboot).';
         } else {
             noticeBox.visible = false;
+        }
+
+        // Thermal Guard card sync
+        const nowMs = Date.now();
+        const cap = nowMs < pendingTempCapUntilMs && pendingTempCap !== undefined
+            ? pendingTempCap
+            : (pwr.max_temp_c ?? snap.config?.power?.max_temp_c ?? null);
+        if (nowMs >= pendingTempCapUntilMs)
+            pendingTempCap = undefined;
+        const capKey = cap === null || cap === undefined ? 'off' : String(cap);
+        for (const [k, b] of guardBtns) {
+            b.checked = k === capKey;
+            b.reactive = !readOnly;
+        }
+        if (cap !== null && cap !== undefined) {
+            if (pwr.thermal_guard_active) {
+                guardCard.add_style_class_name('ac-hw-guard-clamping');
+                guardBadge.text = `CLAMPING ≤ ${cap}°C`;
+                guardBadge.style_class = 'ac-hw-guard-badge ac-hw-guard-badge-hot';
+            } else {
+                guardCard.remove_style_class_name('ac-hw-guard-clamping');
+                guardBadge.text = `≤ ${cap}°C Armed`;
+                guardBadge.style_class = 'ac-hw-guard-badge ac-hw-guard-badge-ok';
+            }
+            guardNoteLbl.text = pwr.thermal_guard_note || `Monitoring CPU/GPU <= ${cap}°C via RAPL, Turbo & Fans`;
+        } else {
+            guardCard.remove_style_class_name('ac-hw-guard-clamping');
+            guardBadge.text = 'Off';
+            guardBadge.style_class = 'ac-hw-guard-badge';
+            guardNoteLbl.text = 'Select 70°C to enforce a hard ceiling via RAPL, Turbo & G-Mode fans';
         }
 
         // Fans sub-tab
         allAutoBtn.reactive = !readOnly;
         allMaxBtn.reactive = !readOnly;
-        const fans = Array.isArray(snap.fans) ? snap.fans : [];
+        allMaxBtn.label = pwr.gmode_active
+            ? 'G-MODE MAX ACTIVE'
+            : (pwr.gmode_ready ? 'All MAX (G-Mode)' : 'All MAX (255)');
         const sig = fans.map(f => f.index).join(',');
         if (sig !== fanSig) {
             fanSig = sig;
+            for (const old of fanCards.values())
+                old.destroyTimer?.();
             fanCards.clear();
             fansList.destroy_all_children();
             if (fans.length === 0) {
@@ -872,29 +1136,44 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             entry.nameLbl.text = f.label;
             entry.rpmLbl.text = `${f.rpm} RPM`;
             entry.metaLbl.text = `${f.boost_pct}% (${f.boost_raw})`;
+
+            const isPending = nowMs < entry.pendingUntilMs && entry.pendingMode !== null;
+            const uiMode = isPending ? entry.pendingMode : f.mode;
+            if (!isPending)
+                entry.pendingMode = null;
+
             for (const [mKey, btn] of entry.modeBtns) {
-                btn.checked = f.mode === mKey;
+                btn.checked = uiMode === mKey;
                 btn.reactive = !readOnly;
             }
             const peak = fanPeakMax(f);
             const liveFrac = clamp(f.rpm / peak, 0, 1);
-            if (f.mode === 'boost' || f.mode === 'rpm') {
+            if (uiMode === 'boost' || uiMode === 'rpm') {
                 entry.slimBar.visible = false;
                 entry.ctrlWrap.visible = true;
                 entry.minusBtn.reactive = !readOnly;
                 entry.plusBtn.reactive = !readOnly;
+                entry.applyBtn.reactive = !readOnly;
                 entry.dragBar.setDisabled(readOnly);
-                if (f.mode === 'boost') {
-                    const frac = clamp((f.target_boost_raw ?? f.boost_raw) / 255, 0, 1);
-                    entry.dragBar.setValues(frac, null, 'cyan');
-                    if (!entry.dragBar.isDragging)
-                        entry.targetLbl.text = `Boost ${Math.round(frac * 100)}% (${f.target_boost_raw}/255)`;
+                if (uiMode === 'boost') {
+                    const rawVal = isPending ? (entry.draftBoostRaw ?? f.target_boost_raw ?? f.boost_raw) : (f.target_boost_raw ?? f.boost_raw);
+                    if (!isPending && !entry.dragBar.isDragging)
+                        entry.draftBoostRaw = rawVal;
+                    const frac = clamp(rawVal / 255, 0, 1);
+                    if (!entry.dragBar.isDragging) {
+                        entry.dragBar.setValues(frac, null, 'cyan');
+                        entry.targetLbl.text = `Boost ${Math.round(frac * 100)}% (${rawVal}/255)`;
+                    }
                     entry.flagChip.visible = false;
                 } else {
                     const maxRpm = peak + 400;
-                    entry.dragBar.setValues(clamp((f.target_rpm || 0) / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
-                    if (!entry.dragBar.isDragging)
-                        entry.targetLbl.text = `Target ${f.target_rpm} RPM (max ~${peak})`;
+                    const tgtRpm = isPending ? (entry.draftTargetRpm ?? f.target_rpm ?? f.rpm) : (f.target_rpm || 0);
+                    if (!isPending && !entry.dragBar.isDragging)
+                        entry.draftTargetRpm = tgtRpm;
+                    if (!entry.dragBar.isDragging) {
+                        entry.dragBar.setValues(clamp(tgtRpm / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
+                        entry.targetLbl.text = `Target ${tgtRpm} RPM (max ~${peak})`;
+                    }
                     if (f.ec_floor_active) {
                         entry.flagChip.text = 'EC floor';
                         entry.flagChip.visible = true;
@@ -908,7 +1187,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             } else {
                 entry.ctrlWrap.visible = false;
                 entry.slimBar.visible = true;
-                entry.slimBar.setValues(liveFrac, null, f.mode === 'max' ? 'fire' : 'muted');
+                entry.slimBar.setValues(liveFrac, null, uiMode === 'max' ? 'fire' : 'muted');
             }
         }
 
@@ -1123,6 +1402,14 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         updateSnapshot,
         getBadgeLevel,
         selectSubTab,
-        destroy() {},
+        destroy() {
+            destroyed = true;
+            if (feedbackTimerId) {
+                GLib.source_remove(feedbackTimerId);
+                feedbackTimerId = 0;
+            }
+            for (const entry of fanCards.values())
+                entry.destroyTimer?.();
+        },
     };
 }

@@ -551,7 +551,9 @@ fn run_main(args: CliArgs) -> i32 {
                     let map_ref = &p2_map;
                     let q_ref = &queue;
                     s.spawn(move || {
-                        while let Some(spec) = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next() {
+                        loop {
+                            let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                            let Some(spec) = next else { break };
                             let r = rec(execute_task(ctx_ref, spec));
                             map_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(r.id.clone(), r);
                         }

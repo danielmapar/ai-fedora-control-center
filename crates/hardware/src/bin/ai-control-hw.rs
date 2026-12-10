@@ -77,7 +77,9 @@ enum Command {
     },
     /// Set platform thermal profile (or "auto").
     Profile { name: String },
-    /// Set a power/thermal knob (`cpu_pl1_w`, `cpu_pl2_w`, `gpu_limit_w`, `cpu_governor`, `cpu_epp`, `turbo_enabled`, `hwp_dynamic_boost`, `tcc_offset_c`).
+    /// Enforce a hard maximum temperature ceiling in °C (55..95, or "off") via RAPL + Turbo + G-Mode fans.
+    TempCap { value: String },
+    /// Set a power/thermal knob (`cpu_pl1_w`, `cpu_pl2_w`, `gpu_limit_w`, `cpu_governor`, `cpu_epp`, `turbo_enabled`, `hwp_dynamic_boost`, `tcc_offset_c`, `max_temp_c`).
     Power { field: String, value: String },
     /// One-click UNCAP MAX WATTS (195W CPU MSR+MMIO, 175W GPU, Perf, 100°C TCC).
     Uncap,
@@ -365,7 +367,7 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
         p.cpu_pl_max_w
     );
     println!(
-        "  CPU Tuning       gov={}  epp={}  turbo={}  hwp={}  TCC={}°C",
+        "  CPU Tuning       gov={}  epp={}  turbo={}  hwp={}  TCC={}°C  G-Mode={}",
         p.cpu_governor.as_deref().unwrap_or("–"),
         p.cpu_epp.as_deref().unwrap_or("–"),
         p.turbo_enabled
@@ -377,7 +379,22 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
         p.tcc_ceiling_c
             .map(|c| c.to_string())
             .unwrap_or_else(|| "–".into()),
+        if p.gmode_active {
+            "ACTIVE"
+        } else if p.gmode_ready {
+            "ready"
+        } else {
+            "off (run sudo ./install.sh --daemon)"
+        },
     );
+    if let Some(cap) = p.max_temp_c {
+        println!(
+            "  Thermal Guard    <= {}°C  [{}]  {}",
+            cap,
+            if p.thermal_guard_active { "CLAMPING" } else { "ARMED" },
+            p.thermal_guard_note.as_deref().unwrap_or("")
+        );
+    }
     if p.gpu_name.is_some() || p.gpu_watts_live.is_some() {
         println!(
             "  GPU              {}  {}  limit {}W (max {}W)",
@@ -631,6 +648,18 @@ fn main() {
                 Some(name)
             };
             run_mutation(&cli, Request::SetProfile { profile: p });
+        }
+        Command::TempCap { value } => {
+            let low = value.trim().to_ascii_lowercase();
+            let cap = if matches!(low.as_str(), "off" | "none" | "auto" | "disable" | "0") {
+                None
+            } else if let Ok(c) = low.trim_end_matches('c').trim_end_matches('°').parse::<u8>() {
+                Some(c.clamp(55, 95))
+            } else {
+                eprintln!("invalid temp-cap '{value}' (expected 55..95 or 'off')");
+                std::process::exit(2);
+            };
+            run_mutation(&cli, Request::SetTempCap { max_temp_c: cap });
         }
         Command::Power { field, value } => {
             let jval = if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("null") {

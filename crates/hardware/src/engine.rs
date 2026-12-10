@@ -6,7 +6,7 @@ use crate::hardware::{Hardware, HardwareDefaults, SysfsRoots};
 use crate::lights::LightsController;
 use crate::protocol::{
     DaemonConfig, FanConfig, FanMode, FanTelemetry, LightCommand, LightZone, OptimizeAction,
-    Request, Snapshot, VERSION, normalize_color, pct_to_raw,
+    Request, Snapshot, VERSION, normalize_color, pct_to_raw, raw_to_pct,
 };
 use crate::rpm_controller::RpmController;
 use crate::sys_opt::{
@@ -15,6 +15,7 @@ use crate::sys_opt::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct Inner {
@@ -32,6 +33,14 @@ struct Inner {
     managed_turbo: bool,
     managed_hwp: bool,
     managed_tcc: bool,
+    gmode_engaged: bool,
+    pre_gmode_profile: Option<String>,
+    cpu_guard_tier: u8,
+    gpu_guard_tier: u8,
+    guard_fan_floor: u8,
+    guard_gmode: bool,
+    guard_baseline_pl_applied: bool,
+    thermal_guard_note: Option<String>,
     last_trim_result: Option<String>,
     last_optimize_ts_ms: Option<u64>,
     last_action_note: Option<String>,
@@ -44,6 +53,7 @@ pub struct ControlEngine {
     notify: Condvar,
     stop: AtomicBool,
     subscribers: AtomicUsize,
+    trim_running: AtomicBool,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -82,6 +92,14 @@ impl ControlEngine {
                 managed_turbo: false,
                 managed_hwp: false,
                 managed_tcc: false,
+                gmode_engaged: false,
+                pre_gmode_profile: None,
+                cpu_guard_tier: 0,
+                gpu_guard_tier: 0,
+                guard_fan_floor: 0,
+                guard_gmode: false,
+                guard_baseline_pl_applied: false,
+                thermal_guard_note: None,
                 last_trim_result: None,
                 last_optimize_ts_ms: None,
                 last_action_note: None,
@@ -91,6 +109,7 @@ impl ControlEngine {
             notify: Condvar::new(),
             stop: AtomicBool::new(false),
             subscribers: AtomicUsize::new(0),
+            trim_running: AtomicBool::new(false),
         });
 
         engine.tick(true);
@@ -125,7 +144,10 @@ impl ControlEngine {
             let interval = {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let any_rpm = g.cfg.data.fans.values().any(|f| f.mode == FanMode::Rpm);
-                if any_rpm || self.subscriber_count() > 0 {
+                let has_temp_cap = g.cfg.data.power.max_temp_c.is_some();
+                if any_rpm || has_temp_cap {
+                    Duration::from_millis(350)
+                } else if self.subscriber_count() > 0 {
                     Duration::from_millis(500)
                 } else {
                     Duration::from_millis(2000)
@@ -173,8 +195,9 @@ impl ControlEngine {
 
     pub fn tick(&self, force: bool) -> Snapshot {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::apply_fans(&mut g, force);
+        Self::apply_thermal_guard(&mut g, force);
         Self::apply_power(&mut g, force);
+        Self::apply_fans(&mut g, force);
         if force {
             if g.cfg.data.speed_optimized {
                 let _ = apply_optimize_speed(g.hw.proc_roots(), g.hw.is_dry_run());
@@ -191,7 +214,7 @@ impl ControlEngine {
         snap
     }
 
-    pub fn handle_request(&self, req: Request) -> Snapshot {
+    pub fn handle_request(self: &Arc<Self>, req: Request) -> Snapshot {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let err: Option<String> = match req {
             Request::Ping | Request::GetState | Request::Subscribe { .. } => None,
@@ -209,12 +232,15 @@ impl ControlEngine {
                 target_rpm,
             } => Self::cmd_set_all_fans(&mut g, mode, boost_raw, boost_pct, target_rpm).err(),
             Request::SetProfile { profile } => Self::cmd_set_profile(&mut g, profile).err(),
+            Request::SetTempCap { max_temp_c } => {
+                Self::cmd_set_temp_cap(&mut g, max_temp_c).err()
+            }
             Request::SetPowerField { field, value } => {
                 Self::cmd_set_power_field(&mut g, &field, value).err()
             }
             Request::UncapMaxWatts => Self::cmd_uncap_max_watts(&mut g).err(),
             Request::ResetPowerStock => Self::cmd_reset_power_stock(&mut g).err(),
-            Request::Optimize { action } => Self::cmd_optimize(&mut g, action).err(),
+            Request::Optimize { action } => self.cmd_optimize(&mut g, action).err(),
             Request::Light { action } => Self::cmd_light(&mut g, action).err(),
         };
 
@@ -225,7 +251,37 @@ impl ControlEngine {
         snap
     }
 
-    fn cmd_optimize(st: &mut Inner, action: OptimizeAction) -> Result<(), String> {
+    fn spawn_background_trim(self: &Arc<Self>, dry_run: bool) -> String {
+        if dry_run {
+            return trim_nvme(true).unwrap_or_else(|e| format!("skipped ({e})"));
+        }
+        if self
+            .trim_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return "already running in background".to_string();
+        }
+        let eng = Arc::clone(self);
+        let _ = thread::Builder::new().name("ac-trim".into()).spawn(move || {
+            let outcome = match trim_nvme(false) {
+                Ok(msg) => (msg.clone(), format!("NVMe TRIM complete: {msg}")),
+                Err(e) => (format!("skipped ({e})"), format!("NVMe TRIM skipped: {e}")),
+            };
+            eng.trim_running.store(false, Ordering::SeqCst);
+            let mut g = eng.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.last_trim_result = Some(outcome.0);
+            g.last_optimize_ts_ms = Some(now_epoch_ms());
+            g.last_action_note = Some(outcome.1);
+            let snap = Self::build_snapshot(&mut g, None);
+            g.last_snapshot = Some(snap);
+            g.version = g.version.wrapping_add(1);
+            eng.notify.notify_all();
+        });
+        "running in background (non-blocking)".to_string()
+    }
+
+    fn cmd_optimize(self: &Arc<Self>, st: &mut Inner, action: OptimizeAction) -> Result<(), String> {
         let proc_roots = st.hw.proc_roots().clone();
         let dry_run = st.hw.is_dry_run();
         match action {
@@ -246,7 +302,7 @@ impl ControlEngine {
                 Ok(())
             }
             OptimizeAction::Trim => {
-                let res = trim_nvme(dry_run)?;
+                let res = self.spawn_background_trim(dry_run);
                 st.last_trim_result = Some(res.clone());
                 st.last_optimize_ts_ms = Some(now_epoch_ms());
                 st.last_action_note = Some(format!("NVMe TRIM: {res}"));
@@ -271,15 +327,10 @@ impl ControlEngine {
                 if let Ok(j_note) = vacuum_journal(dry_run) {
                     parts.push(j_note);
                 }
-                match trim_nvme(dry_run) {
-                    Ok(t_note) => {
-                        st.last_trim_result = Some(t_note.clone());
-                        parts.push(format!("TRIM: {t_note}"));
-                    }
-                    Err(e) => {
-                        st.last_trim_result = Some(format!("skipped ({e})"));
-                    }
-                }
+                let t_note = self.spawn_background_trim(dry_run);
+                st.last_trim_result = Some(t_note.clone());
+                parts.push(format!("TRIM: {t_note}"));
+
                 st.last_optimize_ts_ms = Some(now_epoch_ms());
                 st.last_action_note = Some(format!("Quick Boost: {}", parts.join(" · ")));
                 Ok(())
@@ -399,9 +450,38 @@ impl ControlEngine {
         if mode != FanMode::Rpm {
             st.rpm.reset_fan(fan);
         }
+        let note = match mode {
+            FanMode::Auto => format!("Fan {fan} -> Auto (EC controlled)"),
+            FanMode::Max => format!("Fan {fan} -> MAX (255/255)"),
+            FanMode::Boost => format!(
+                "Fan {fan} -> Boost {}% ({}/255)",
+                raw_to_pct(entry.boost_raw),
+                entry.boost_raw
+            ),
+            FanMode::Rpm => format!("Fan {fan} -> Target {} RPM", entry.target_rpm),
+        };
         st.cfg.data.fans.insert(fan, entry);
+
+        // If user switches to an individual Boost/RPM/Max channel while `performance` is pinned,
+        // release `performance` to `balanced-performance` so Dell EC honors per-fan `fanN_boost`.
+        let all_max = !valid.is_empty()
+            && valid.iter().all(|i| st.cfg.data.fan_cfg(*i).mode == FanMode::Max);
+        if mode != FanMode::Auto
+            && !all_max
+            && st.cfg.data.power.profile.as_deref() == Some("performance")
+            && st
+                .hw
+                .get_profile_choices()
+                .iter()
+                .any(|c| c == "balanced-performance")
+        {
+            st.cfg.data.power.profile = Some("balanced-performance".into());
+        }
+
         let _ = st.cfg.save();
+        Self::apply_thermal_guard(st, false);
         Self::apply_fans(st, true);
+        st.last_action_note = Some(note);
         Ok(())
     }
 
@@ -416,6 +496,8 @@ impl ControlEngine {
         if indices.is_empty() {
             return Err("no controllable fans discovered".into());
         }
+        let mut applied_raw = 0u8;
+        let mut applied_rpm = 0u32;
         for fan in indices {
             let mut entry = st.cfg.data.fan_cfg(fan);
             entry.mode = mode;
@@ -427,12 +509,63 @@ impl ControlEngine {
             if let Some(rpm) = target_rpm {
                 entry.target_rpm = rpm.min(12_000);
             }
+            applied_raw = entry.boost_raw;
+            applied_rpm = entry.target_rpm;
             if mode != FanMode::Rpm {
                 st.rpm.reset_fan(fan);
             }
             st.cfg.data.fans.insert(fan, entry);
         }
+        if (matches!(mode, FanMode::Boost | FanMode::Rpm)
+            || (mode == FanMode::Auto && st.hw.gmode_ready()))
+            && st.cfg.data.power.profile.as_deref() == Some("performance")
+            && st
+                .hw
+                .get_profile_choices()
+                .iter()
+                .any(|c| c == "balanced-performance")
+        {
+            st.cfg.data.power.profile = Some("balanced-performance".into());
+        }
         let _ = st.cfg.save();
+        Self::apply_thermal_guard(st, false);
+        Self::apply_fans(st, true);
+        st.last_action_note = Some(match mode {
+            FanMode::Auto => "All fans -> Auto (EC controlled)".into(),
+            FanMode::Max => {
+                if st.hw.gmode_ready() {
+                    "All fans -> MAX · G-Mode ENGAGED (true jet overdrive)".into()
+                } else {
+                    "All fans -> MAX (255/255) · run sudo ./install.sh --daemon for G-Mode overdrive"
+                        .into()
+                }
+            }
+            FanMode::Boost => format!(
+                "All fans -> Boost {}% ({applied_raw}/255)",
+                raw_to_pct(applied_raw)
+            ),
+            FanMode::Rpm => format!("All fans -> Target {applied_rpm} RPM"),
+        });
+        Ok(())
+    }
+
+    fn cmd_set_temp_cap(st: &mut Inner, max_temp_c: Option<u8>) -> Result<(), String> {
+        let clamped = max_temp_c.map(|c| c.clamp(55, 95));
+        st.cfg.data.power.max_temp_c = clamped;
+        if let Some(c) = clamped {
+            // Also hint BIOS TCC if within 0..15 offset range (best-effort; BIOS may lock it).
+            if (85..=100).contains(&c) {
+                let _ = st.hw.set_tcc_offset_c(100 - c);
+            }
+            st.last_action_note = Some(format!(
+                "Thermal Guard locked <= {c}°C (RAPL + Turbo + G-Mode fan protection)"
+            ));
+        } else {
+            st.last_action_note = Some("Thermal Guard disabled".into());
+        }
+        let _ = st.cfg.save();
+        Self::apply_thermal_guard(st, true);
+        Self::apply_power(st, true);
         Self::apply_fans(st, true);
         Ok(())
     }
@@ -563,15 +696,36 @@ impl ControlEngine {
                     st.managed_tcc = true;
                 }
             }
+            "max_temp_c" => {
+                if is_clear
+                    || value
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none"))
+                {
+                    return Self::cmd_set_temp_cap(st, None);
+                }
+                let v = parse_u32(&value, field)?.clamp(55, 95) as u8;
+                return Self::cmd_set_temp_cap(st, Some(v));
+            }
             other => return Err(format!("unknown power field '{other}'")),
         }
 
         let _ = st.cfg.save();
+        Self::apply_thermal_guard(st, false);
         Self::apply_power(st, true);
         Ok(())
     }
 
     fn cmd_uncap_max_watts(st: &mut Inner) -> Result<(), String> {
+        // Explicitly unleashing max watts clears any active low-temp ceiling guard.
+        st.cfg.data.power.max_temp_c = None;
+        st.cpu_guard_tier = 0;
+        st.gpu_guard_tier = 0;
+        st.guard_fan_floor = 0;
+        st.guard_gmode = false;
+        st.guard_baseline_pl_applied = false;
+        st.thermal_guard_note = None;
+
         let mut errors = Vec::new();
         if st.hw.get_profile_choices().iter().any(|c| c == "performance") {
             match st.hw.set_profile("performance") {
@@ -657,6 +811,12 @@ impl ControlEngine {
 
     fn cmd_reset_power_stock(st: &mut Inner) -> Result<(), String> {
         st.cfg.data.power = Default::default();
+        st.cpu_guard_tier = 0;
+        st.gpu_guard_tier = 0;
+        st.guard_fan_floor = 0;
+        st.guard_gmode = false;
+        st.guard_baseline_pl_applied = false;
+        st.thermal_guard_note = None;
         if st.hw.get_profile_choices().iter().any(|c| c == "balanced") {
             let _ = st.hw.set_profile("balanced");
         } else if let Some(ref p) = st.defaults.profile {
@@ -669,9 +829,315 @@ impl ControlEngine {
         Ok(())
     }
 
+    /// Closed-loop software Thermal Guard enforcing `max_temp_c` even when Dell BIOS locks Intel TCC.
+    /// Layers proactive fan floor + G-Mode blast + Intel RAPL MSR/MMIO PL1/PL2 clamping + `no_turbo`
+    /// + EPP + NVIDIA NVML power clamping with clean hysteresis so temps stay <= `max_temp_c`.
+    fn apply_thermal_guard(st: &mut Inner, force: bool) {
+        let Some(cap_u8) = st.cfg.data.power.max_temp_c else {
+            let was_active = st.cpu_guard_tier > 0
+                || st.gpu_guard_tier > 0
+                || st.guard_fan_floor > 0
+                || st.guard_gmode
+                || st.guard_baseline_pl_applied;
+            st.cpu_guard_tier = 0;
+            st.gpu_guard_tier = 0;
+            st.guard_fan_floor = 0;
+            st.guard_gmode = false;
+            st.guard_baseline_pl_applied = false;
+            st.thermal_guard_note = None;
+            if was_active {
+                Self::restore_guard_released_power(st);
+            }
+            return;
+        };
+
+        let cap = cap_u8 as f32;
+        let (cpu_temp_c, _) = st.hw.cpu_temp_and_crit();
+        let gpu_snap = st.hw.read_gpu();
+        let gpu_temp_c = gpu_snap.as_ref().and_then(|g| g.temp_c);
+        let hot = match (cpu_temp_c, gpu_temp_c) {
+            (Some(c), Some(g)) => Some(c.max(g)),
+            (c, g) => c.or(g),
+        };
+
+        // 1. Continuous proactive fan floor & G-Mode overdrive trigger
+        if let Some(t) = hot {
+            if t >= cap - 2.0 {
+                st.guard_fan_floor = 255;
+                st.guard_gmode = true;
+            } else if t >= cap - 8.0 {
+                let frac = ((t - (cap - 8.0)) / 6.0).clamp(0.0, 1.0);
+                st.guard_fan_floor = (115.0 + frac * 140.0).round() as u8;
+                st.guard_gmode = st.guard_gmode && t > cap - 5.0;
+            } else if st.guard_fan_floor > 0 && t > cap - 11.0 {
+                st.guard_fan_floor = 75;
+                st.guard_gmode = false;
+            } else {
+                st.guard_fan_floor = 0;
+                st.guard_gmode = false;
+            }
+        }
+
+        // 2. CPU Power / Turbo / EPP thermal clamping (bypasses locked Dell TCC MSR!)
+        let prev_cpu_tier = st.cpu_guard_tier;
+        if let Some(cpu) = cpu_temp_c {
+            let next_tier = if cpu >= cap - 1.0 {
+                3
+            } else if cpu >= cap - 3.0 {
+                if prev_cpu_tier == 3 && cpu > cap - 3.5 {
+                    3
+                } else {
+                    2
+                }
+            } else if cpu >= cap - 6.0 {
+                if prev_cpu_tier == 3 && cpu > cap - 3.5 {
+                    3
+                } else if prev_cpu_tier >= 2 && cpu > cap - 5.5 {
+                    2
+                } else {
+                    1
+                }
+            } else if cpu > cap - 8.0 {
+                if prev_cpu_tier >= 2 && cpu > cap - 5.5 {
+                    2
+                } else if prev_cpu_tier >= 1 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            st.cpu_guard_tier = next_tier;
+
+            let user_pl1 = st.cfg.data.power.cpu_pl1_w.unwrap_or(st.hw.cpu_pl_max_w());
+            let user_pl2 = st.cfg.data.power.cpu_pl2_w.unwrap_or(st.hw.cpu_pl_max_w());
+            let epp_choices = st.hw.epp_choices();
+
+            match next_tier {
+                3 => {
+                    let pl1 = user_pl1.min(18);
+                    let pl2 = user_pl2.min(22);
+                    let _ = st.hw.set_cpu_pl_watts(0, pl1);
+                    let _ = st.hw.set_cpu_pl_watts(1, pl2);
+                    let _ = st.hw.set_turbo_enabled(false);
+                    if epp_choices.iter().any(|e| e == "power") {
+                        let _ = st.hw.set_epp("power");
+                    }
+                    st.guard_fan_floor = 255;
+                    st.guard_gmode = true;
+                }
+                2 => {
+                    let pl1 = user_pl1.min(28);
+                    let pl2 = user_pl2.min(35);
+                    let _ = st.hw.set_cpu_pl_watts(0, pl1);
+                    let _ = st.hw.set_cpu_pl_watts(1, pl2);
+                    let _ = st.hw.set_turbo_enabled(false);
+                    if epp_choices.iter().any(|e| e == "balance_power") {
+                        let _ = st.hw.set_epp("balance_power");
+                    } else if epp_choices.iter().any(|e| e == "power") {
+                        let _ = st.hw.set_epp("power");
+                    }
+                }
+                1 => {
+                    let pl1 = user_pl1.min(40);
+                    let pl2 = user_pl2.min(55);
+                    let _ = st.hw.set_cpu_pl_watts(0, pl1);
+                    let _ = st.hw.set_cpu_pl_watts(1, pl2);
+                    if prev_cpu_tier >= 2 {
+                        let want_turbo = st
+                            .cfg
+                            .data
+                            .power
+                            .turbo_enabled
+                            .or(st.defaults.turbo_enabled)
+                            .unwrap_or(true);
+                        let _ = st.hw.set_turbo_enabled(want_turbo);
+                    }
+                    if epp_choices.iter().any(|e| e == "balance_power") {
+                        let _ = st.hw.set_epp("balance_power");
+                    }
+                }
+                _ => {
+                    if prev_cpu_tier > 0 {
+                        Self::restore_guard_released_power(st);
+                    }
+                    // Baseline anti-spike shield for strict <=75°C caps: prevents instant 165W
+                    // bursts from overshooting 70°C between control ticks while preserving full speed.
+                    if cap_u8 <= 75 {
+                        let (msr1, msr2) = st.hw.get_cpu_pl_msr();
+                        let (mmio1, mmio2) = st.hw.get_cpu_pl_mmio();
+                        let cap_pl1 = user_pl1.min(55);
+                        let cap_pl2 = user_pl2.min(75);
+                        if force
+                            || msr1.is_some_and(|w| w > cap_pl1)
+                            || mmio1.is_some_and(|w| w > cap_pl1)
+                        {
+                            let _ = st.hw.set_cpu_pl_watts(0, cap_pl1);
+                            st.guard_baseline_pl_applied = true;
+                        }
+                        if force
+                            || msr2.is_some_and(|w| w > cap_pl2)
+                            || mmio2.is_some_and(|w| w > cap_pl2)
+                        {
+                            let _ = st.hw.set_cpu_pl_watts(1, cap_pl2);
+                            st.guard_baseline_pl_applied = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. GPU Power thermal clamping (NVML)
+        let prev_gpu_tier = st.gpu_guard_tier;
+        if let Some(gpu) = gpu_temp_c {
+            let next_gpu = if gpu >= cap - 1.0 {
+                2
+            } else if gpu >= cap - 4.0 {
+                if prev_gpu_tier == 2 && gpu > cap - 3.5 {
+                    2
+                } else {
+                    1
+                }
+            } else if gpu <= cap - 7.0 {
+                0
+            } else {
+                prev_gpu_tier
+            };
+            st.gpu_guard_tier = next_gpu;
+
+            if next_gpu > 0 && st.hw.probe_gpu_writable() {
+                let target_w = if next_gpu == 2 {
+                    st.guard_fan_floor = 255;
+                    st.guard_gmode = true;
+                    60
+                } else {
+                    85
+                };
+                let user_gpu = st.cfg.data.power.gpu_limit_w.unwrap_or(target_w);
+                let clamp_w = user_gpu.min(target_w);
+                let cur = gpu_snap.as_ref().and_then(|g| g.limit_w);
+                if force || cur.is_none_or(|w| w > clamp_w) {
+                    let _ = st.hw.set_gpu_power_limit_w(clamp_w);
+                }
+            } else if prev_gpu_tier > 0 && next_gpu == 0 && st.hw.probe_gpu_writable() {
+                if let Some(w) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w) {
+                    let _ = st.hw.set_gpu_power_limit_w(w);
+                }
+            }
+        }
+
+        // 4. Human-readable telemetry status note
+        st.thermal_guard_note = Some(if st.cpu_guard_tier >= 3 {
+            format!("Hard clamp <= {cap_u8}°C (18W · Turbo OFF · G-Mode)")
+        } else if st.cpu_guard_tier == 2 {
+            format!("Holding <= {cap_u8}°C (28W · Turbo OFF)")
+        } else if st.cpu_guard_tier == 1 {
+            format!("Cooling <= {cap_u8}°C (40W · Fans ramped)")
+        } else if st.gpu_guard_tier > 0 {
+            format!("GPU clamped <= {cap_u8}°C")
+        } else if st.guard_fan_floor > 0 {
+            format!(
+                "Pre-cooling <= {cap_u8}°C (fan floor {}%)",
+                raw_to_pct(st.guard_fan_floor)
+            )
+        } else {
+            format!("Armed <= {cap_u8}°C (cool)")
+        });
+    }
+
+    fn restore_guard_released_power(st: &mut Inner) {
+        if let Some(w) = st.cfg.data.power.cpu_pl1_w.or(st.defaults.cpu_pl1_w) {
+            let _ = st.hw.set_cpu_pl_watts(0, w);
+        }
+        if let Some(w) = st.cfg.data.power.cpu_pl2_w.or(st.defaults.cpu_pl2_w) {
+            let _ = st.hw.set_cpu_pl_watts(1, w);
+        }
+        if let Some(t) = st
+            .cfg
+            .data
+            .power
+            .turbo_enabled
+            .or(st.defaults.turbo_enabled)
+        {
+            let _ = st.hw.set_turbo_enabled(t);
+        }
+        if let Some(ref epp) = st.cfg.data.power.cpu_epp.clone().or_else(|| st.defaults.cpu_epp.clone()) {
+            let _ = st.hw.set_epp(epp);
+        }
+        if st.hw.probe_gpu_writable()
+            && let Some(gw) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w)
+        {
+            let _ = st.hw.set_gpu_power_limit_w(gw);
+        }
+    }
+
     fn apply_fans(st: &mut Inner, force: bool) {
         let raw_fans = st.hw.read_fans();
         let mut peaks_dirty = false;
+
+        let all_max = !raw_fans.is_empty()
+            && raw_fans
+                .iter()
+                .all(|f| st.cfg.data.fan_cfg(f.index).mode == FanMode::Max);
+        let any_manual = raw_fans.iter().any(|f| {
+            matches!(
+                st.cfg.data.fan_cfg(f.index).mode,
+                FanMode::Boost | FanMode::Rpm | FanMode::Max
+            )
+        });
+        let gmode_ready = st.hw.gmode_ready();
+        let choices = st.hw.get_profile_choices();
+        let has_perf = choices.iter().any(|c| c == "performance");
+        let fallback_manual_prof = ["balanced-performance", "balanced"]
+            .into_iter()
+            .find(|c| choices.iter().any(|ch| ch == c));
+
+        // Coordinate Alienware WMAX G-Mode (`performance` + `force_gmode=1`) vs per-fan `fanN_boost`:
+        // - Under G-Mode (`all_max` or Thermal Guard critical blast with `force_gmode=1`), writing
+        //   `performance` triggers Dell WMAX 0xAB full jet-engine fan overdrive across all 4 fans.
+        // - Outside G-Mode, `performance` makes Dell x17 R2 EC ignore `fanN_boost`, so individual
+        //   Boost/RPM channels (or All MAX before G-Mode reload) use `balanced-performance`.
+        let want_gmode = (all_max || st.guard_gmode) && gmode_ready && has_perf;
+        if want_gmode {
+            if !st.gmode_engaged || st.hw.get_profile().as_deref() != Some("performance") {
+                if st.pre_gmode_profile.is_none() {
+                    let cur = st
+                        .cfg
+                        .data
+                        .power
+                        .profile
+                        .clone()
+                        .or_else(|| st.hw.get_profile())
+                        .filter(|p| p != "performance")
+                        .or_else(|| fallback_manual_prof.map(str::to_string));
+                    st.pre_gmode_profile = cur;
+                }
+                let _ = st.hw.set_profile_force("performance");
+                st.gmode_engaged = true;
+            }
+        } else if st.gmode_engaged {
+            let restore = if any_manual && !all_max {
+                fallback_manual_prof.map(str::to_string)
+            } else {
+                st.cfg
+                    .data
+                    .power
+                    .profile
+                    .clone()
+                    .filter(|p| p != "performance")
+                    .or_else(|| st.pre_gmode_profile.take())
+                    .or_else(|| fallback_manual_prof.map(str::to_string))
+            };
+            if let Some(ref prof) = restore {
+                let _ = st.hw.set_profile(prof);
+            }
+            st.gmode_engaged = false;
+        } else if any_manual && st.hw.get_profile().as_deref() == Some("performance") {
+            if let Some(prof) = fallback_manual_prof {
+                let _ = st.hw.set_profile(prof);
+            }
+        }
 
         for fan in raw_fans {
             let prev_peak = st
@@ -703,9 +1169,10 @@ impl ControlEngine {
                     res.next_boost
                 }
             };
+            let effective_raw = desired_raw.max(st.guard_fan_floor);
 
-            if force || fan.boost_raw != desired_raw {
-                let _ = st.hw.set_fan_boost(fan.index, desired_raw);
+            if force || fan.boost_raw != effective_raw {
+                let _ = st.hw.set_fan_boost(fan.index, effective_raw);
             }
         }
 
@@ -716,8 +1183,12 @@ impl ControlEngine {
 
     fn apply_power(st: &mut Inner, force: bool) {
         let p = st.cfg.data.power.clone();
+        let cpu_clamped = st.cpu_guard_tier > 0;
+        let gpu_clamped = st.gpu_guard_tier > 0;
+        let anti_spike_cap = p.max_temp_c.is_some_and(|c| c <= 75);
 
-        if let Some(ref prof) = p.profile
+        if !st.gmode_engaged
+            && let Some(ref prof) = p.profile
             && (force || st.hw.get_profile().as_deref() != Some(prof.as_str()))
         {
             let _ = st.hw.set_profile(prof);
@@ -726,28 +1197,34 @@ impl ControlEngine {
         let (msr1, msr2) = st.hw.get_cpu_pl_msr();
         let (mmio1, mmio2) = st.hw.get_cpu_pl_mmio();
 
-        if let Some(w) = p.cpu_pl1_w {
-            if force || msr1 != Some(w) || (mmio1.is_some() && mmio1 != Some(w)) {
-                let _ = st.hw.set_cpu_pl_watts(0, w);
+        if !cpu_clamped {
+            if let Some(w) = p.cpu_pl1_w {
+                let eff = if anti_spike_cap { w.min(55) } else { w };
+                if force || msr1 != Some(eff) || (mmio1.is_some() && mmio1 != Some(eff)) {
+                    let _ = st.hw.set_cpu_pl_watts(0, eff);
+                }
+                st.managed_pl1 = true;
+            } else if st.managed_pl1 {
+                if let Some(d) = st.defaults.cpu_pl1_w {
+                    let eff = if anti_spike_cap { d.min(55) } else { d };
+                    let _ = st.hw.set_cpu_pl_watts(0, eff);
+                }
+                st.managed_pl1 = false;
             }
-            st.managed_pl1 = true;
-        } else if st.managed_pl1 {
-            if let Some(d) = st.defaults.cpu_pl1_w {
-                let _ = st.hw.set_cpu_pl_watts(0, d);
-            }
-            st.managed_pl1 = false;
-        }
 
-        if let Some(w) = p.cpu_pl2_w {
-            if force || msr2 != Some(w) || (mmio2.is_some() && mmio2 != Some(w)) {
-                let _ = st.hw.set_cpu_pl_watts(1, w);
+            if let Some(w) = p.cpu_pl2_w {
+                let eff = if anti_spike_cap { w.min(75) } else { w };
+                if force || msr2 != Some(eff) || (mmio2.is_some() && mmio2 != Some(eff)) {
+                    let _ = st.hw.set_cpu_pl_watts(1, eff);
+                }
+                st.managed_pl2 = true;
+            } else if st.managed_pl2 {
+                if let Some(d) = st.defaults.cpu_pl2_w {
+                    let eff = if anti_spike_cap { d.min(75) } else { d };
+                    let _ = st.hw.set_cpu_pl_watts(1, eff);
+                }
+                st.managed_pl2 = false;
             }
-            st.managed_pl2 = true;
-        } else if st.managed_pl2 {
-            if let Some(d) = st.defaults.cpu_pl2_w {
-                let _ = st.hw.set_cpu_pl_watts(1, d);
-            }
-            st.managed_pl2 = false;
         }
 
         if let Some(ref gov) = p.cpu_governor {
@@ -762,28 +1239,30 @@ impl ControlEngine {
             st.managed_gov = false;
         }
 
-        if let Some(ref epp) = p.cpu_epp {
-            if force || st.hw.get_epp().as_deref() != Some(epp.as_str()) {
-                let _ = st.hw.set_epp(epp);
+        if !cpu_clamped {
+            if let Some(ref epp) = p.cpu_epp {
+                if force || st.hw.get_epp().as_deref() != Some(epp.as_str()) {
+                    let _ = st.hw.set_epp(epp);
+                }
+                st.managed_epp = true;
+            } else if st.managed_epp {
+                if let Some(ref d) = st.defaults.cpu_epp {
+                    let _ = st.hw.set_epp(d);
+                }
+                st.managed_epp = false;
             }
-            st.managed_epp = true;
-        } else if st.managed_epp {
-            if let Some(ref d) = st.defaults.cpu_epp {
-                let _ = st.hw.set_epp(d);
-            }
-            st.managed_epp = false;
-        }
 
-        if let Some(turbo) = p.turbo_enabled {
-            if force || st.hw.get_turbo_enabled() != Some(turbo) {
-                let _ = st.hw.set_turbo_enabled(turbo);
+            if let Some(turbo) = p.turbo_enabled {
+                if force || st.hw.get_turbo_enabled() != Some(turbo) {
+                    let _ = st.hw.set_turbo_enabled(turbo);
+                }
+                st.managed_turbo = true;
+            } else if st.managed_turbo {
+                if let Some(d) = st.defaults.turbo_enabled {
+                    let _ = st.hw.set_turbo_enabled(d);
+                }
+                st.managed_turbo = false;
             }
-            st.managed_turbo = true;
-        } else if st.managed_turbo {
-            if let Some(d) = st.defaults.turbo_enabled {
-                let _ = st.hw.set_turbo_enabled(d);
-            }
-            st.managed_turbo = false;
         }
 
         if let Some(hwp) = p.hwp_dynamic_boost {
@@ -810,19 +1289,21 @@ impl ControlEngine {
             st.managed_tcc = false;
         }
 
-        if let Some(gw) = p.gpu_limit_w {
-            if st.hw.probe_gpu_writable() {
-                let cur = st.hw.read_gpu().and_then(|g| g.limit_w);
-                if force || cur != Some(gw) {
-                    let _ = st.hw.set_gpu_power_limit_w(gw);
+        if !gpu_clamped {
+            if let Some(gw) = p.gpu_limit_w {
+                if st.hw.probe_gpu_writable() {
+                    let cur = st.hw.read_gpu().and_then(|g| g.limit_w);
+                    if force || cur != Some(gw) {
+                        let _ = st.hw.set_gpu_power_limit_w(gw);
+                    }
+                    st.managed_gpu = true;
                 }
-                st.managed_gpu = true;
+            } else if st.managed_gpu {
+                if let Some(d) = st.defaults.gpu_default_w {
+                    let _ = st.hw.set_gpu_power_limit_w(d);
+                }
+                st.managed_gpu = false;
             }
-        } else if st.managed_gpu {
-            if let Some(d) = st.defaults.gpu_default_w {
-                let _ = st.hw.set_gpu_power_limit_w(d);
-            }
-            st.managed_gpu = false;
         }
     }
 
@@ -830,7 +1311,12 @@ impl ControlEngine {
         let gpu_snap = st.hw.read_gpu();
         let (cpu_temp_c, cpu_crit_c) = st.hw.cpu_temp_and_crit();
         let temps = st.hw.read_temps(gpu_snap.as_ref());
-        let power = st.hw.power_telemetry(gpu_snap.as_ref(), false);
+        let mut power = st.hw.power_telemetry(gpu_snap.as_ref(), false);
+        power.max_temp_c = st.cfg.data.power.max_temp_c;
+        power.thermal_guard_active =
+            st.cpu_guard_tier > 0 || st.gpu_guard_tier > 0 || st.guard_fan_floor > 0;
+        power.thermal_guard_note = st.thermal_guard_note.clone();
+        power.gmode_active = st.gmode_engaged && power.profile.as_deref() == Some("performance");
         let sys_metrics = read_sys_metrics(
             st.hw.proc_roots(),
             st.last_trim_result.clone(),

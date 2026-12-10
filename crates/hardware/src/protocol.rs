@@ -287,6 +287,8 @@ pub struct PowerConfig {
     pub turbo_enabled: Option<bool>,
     pub hwp_dynamic_boost: Option<bool>,
     pub tcc_offset_c: Option<u8>,
+    #[serde(default)]
+    pub max_temp_c: Option<u8>,
 }
 
 /// Root persistent daemon configuration (`/var/lib/ai-control/config.json`).
@@ -366,6 +368,16 @@ pub struct PowerTelemetry {
     pub gpu_max_w: Option<u32>,
     pub gpu_limit_writable: bool,
     pub uncapped: bool,
+    #[serde(default)]
+    pub max_temp_c: Option<u8>,
+    #[serde(default)]
+    pub thermal_guard_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_guard_note: Option<String>,
+    #[serde(default)]
+    pub gmode_ready: bool,
+    #[serde(default)]
+    pub gmode_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +476,9 @@ pub enum Request {
     },
     SetProfile {
         profile: Option<String>,
+    },
+    SetTempCap {
+        max_temp_c: Option<u8>,
     },
     SetPowerField {
         field: String,

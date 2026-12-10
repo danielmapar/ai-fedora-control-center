@@ -74,8 +74,8 @@ reset
 check "$rc" 0 "clean deep exits 0"
 check "$(cat "$FAKE/updater")" "UPDATER --cleanup-only --cleanup deep" "clean deep forwards cleanup-only"
 
-# 5. Hardware subcommands: status, fan, power, uncap, light, optimize
-for sub in "status --json" "fan 0 max" "uncap" "light cyan" "optimize boost" "auto-all" "ping"; do
+# 5. Hardware subcommands: status, fan, temp-cap, power, uncap, light, optimize
+for sub in "status --json" "fan 1 max" "temp-cap 70" "uncap" "light cyan" "optimize boost" "auto-all" "max-all" "ping"; do
     reset
     # shellcheck disable=SC2086
     "$APP" $sub; rc=$?

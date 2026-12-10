@@ -91,6 +91,11 @@ def default_state():
             "gpu_max_w": 175,
             "gpu_limit_writable": True,
             "uncapped": False,
+            "max_temp_c": 70,
+            "thermal_guard_active": False,
+            "thermal_guard_note": "Armed <= 70°C (cool)",
+            "gmode_ready": True,
+            "gmode_active": False,
         },
         "lights": {
             "available": True,
@@ -140,7 +145,7 @@ def default_state():
         "config": {
             "fans": {},
             "learned_max_rpm": {"1": 5700, "2": 5400, "3": 7600, "4": 7400},
-            "power": {"profile": "balanced-performance"},
+            "power": {"profile": "balanced-performance", "max_temp_c": 70},
             "lights": {"mode": "static", "color1": "00d4ff", "color2": "8e5cf6", "brightness": 85, "speed": 50, "keyboard_on": True, "chassis_on": True, "power_btn_on": False, "managed": True},
             "speed_optimized": False,
         },
@@ -296,14 +301,37 @@ def main():
                 elif mode == "rpm" and val is not None:
                     f["target_rpm"] = val
                 recalc_fan(f)
+                st["last_action_note"] = f"Fan {idx} -> {mode}"
+        st["power"]["gmode_active"] = all(f["mode"] == "max" for f in st["fans"])
     elif cmd == "max-all":
         for f in st["fans"]:
             f["mode"] = "max"
             recalc_fan(f)
+        st["power"]["profile"] = "performance"
+        st["power"]["gmode_active"] = True
+        st["last_action_note"] = "All fans -> MAX · G-Mode ENGAGED (true jet overdrive)"
     elif cmd == "auto-all":
         for f in st["fans"]:
             f["mode"] = "auto"
             recalc_fan(f)
+        st["power"]["profile"] = "balanced-performance"
+        st["power"]["gmode_active"] = False
+        st["last_action_note"] = "All fans -> Auto (EC controlled)"
+    elif cmd == "temp-cap":
+        raw_v = args[1].lower() if len(args) > 1 else "off"
+        if raw_v in ("off", "none", "auto", "0"):
+            st["power"]["max_temp_c"] = None
+            st["config"]["power"]["max_temp_c"] = None
+            st["power"]["thermal_guard_active"] = False
+            st["power"]["thermal_guard_note"] = None
+            st["last_action_note"] = "Thermal Guard disabled"
+        else:
+            cap = max(55, min(95, int(raw_v.rstrip("c°"))))
+            st["power"]["max_temp_c"] = cap
+            st["config"]["power"]["max_temp_c"] = cap
+            st["power"]["thermal_guard_active"] = st.get("cpu_temp_c", 0) >= cap - 6
+            st["power"]["thermal_guard_note"] = f"Armed <= {cap}°C (cool)"
+            st["last_action_note"] = f"Thermal Guard locked <= {cap}°C"
     elif cmd == "boost-all":
         val = int(args[1])
         raw = val if "--raw" in args else pct_to_raw(val)

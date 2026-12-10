@@ -22,6 +22,8 @@ pub struct SysfsRoots {
     pub pci_devices: PathBuf,
     pub awcc_socket: PathBuf,
     pub legacy_fan_socket: PathBuf,
+    pub gmode_param: PathBuf,
+    pub gmode_modprobe_conf: PathBuf,
     pub proc_roots: ProcRoots,
     pub hid_roots: HidRoots,
     pub enable_nvml: bool,
@@ -40,6 +42,8 @@ impl Default for SysfsRoots {
             pci_devices: PathBuf::from("/sys/bus/pci/devices"),
             awcc_socket: PathBuf::from("/run/awcc/awccd.sock"),
             legacy_fan_socket: PathBuf::from("/run/ai-fan-control/daemon.sock"),
+            gmode_param: PathBuf::from("/sys/module/alienware_wmi/parameters/force_gmode"),
+            gmode_modprobe_conf: PathBuf::from("/etc/modprobe.d/alienware-wmi-gmode.conf"),
             proc_roots: ProcRoots::default(),
             hid_roots: HidRoots::default(),
             enable_nvml: true,
@@ -410,6 +414,40 @@ impl Hardware {
         self.cached_profile_choices.clone()
     }
 
+    pub fn gmode_ready(&self) -> bool {
+        if let Some(v) = read_trimmed(&self.roots.gmode_param) {
+            return matches!(v.to_ascii_lowercase().as_str(), "y" | "1" | "true");
+        }
+        if let Ok(conf) = fs::read_to_string(&self.roots.gmode_modprobe_conf) {
+            for line in conf.lines() {
+                let s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                let low = s.to_ascii_lowercase();
+                if (low.contains("alienware_wmi") || low.contains("alienware-wmi"))
+                    && (low.contains("force_gmode=1")
+                        || low.contains("force_gmode=y")
+                        || low.contains("force_gmode=true"))
+                {
+                    return true;
+                }
+            }
+        }
+        if self.roots.hwmon == Path::new("/sys/class/hwmon")
+            && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+        {
+            let low = cmdline.to_ascii_lowercase();
+            if low.contains("alienware_wmi.force_gmode=1")
+                || low.contains("alienware-wmi.force_gmode=1")
+                || low.contains("alienware_wmi.force_gmode=y")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn set_profile(&self, profile: &str) -> Result<(), String> {
         let choices = self.get_profile_choices();
         if !choices.iter().any(|c| c == profile) {
@@ -417,6 +455,34 @@ impl Hardware {
         }
         if self.get_profile().as_deref() == Some(profile) {
             return Ok(());
+        }
+        write_sysfs(&self.roots.platform_profile, profile, self.dry_run)?;
+        if !self.dry_run {
+            let actual = self.get_profile();
+            if actual.as_deref() != Some(profile) {
+                return Err(format!(
+                    "firmware rejected profile '{profile}' (remained '{}')",
+                    actual.unwrap_or_else(|| "unknown".into())
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Force-retrigger a platform profile transition so WMAX G-Mode (`0xAB`) actually fires
+    /// even when sysfs already reported `performance` before `force_gmode=1` was armed.
+    pub fn set_profile_force(&self, profile: &str) -> Result<(), String> {
+        let choices = self.get_profile_choices();
+        if !choices.iter().any(|c| c == profile) {
+            return Err(format!("unknown platform profile '{profile}'"));
+        }
+        if self.get_profile().as_deref() == Some(profile) {
+            let bounce = ["balanced-performance", "balanced"]
+                .into_iter()
+                .find(|c| *c != profile && choices.iter().any(|ch| ch == c));
+            if let Some(alt) = bounce {
+                let _ = write_sysfs(&self.roots.platform_profile, alt, self.dry_run);
+            }
         }
         write_sysfs(&self.roots.platform_profile, profile, self.dry_run)?;
         if !self.dry_run {
@@ -909,6 +975,11 @@ impl Hardware {
             gpu_max_w: gpu_snap.and_then(|g| g.max_w),
             gpu_limit_writable,
             uncapped,
+            max_temp_c: None,
+            thermal_guard_active: false,
+            thermal_guard_note: None,
+            gmode_ready: self.gmode_ready(),
+            gmode_active: false,
         }
     }
 }

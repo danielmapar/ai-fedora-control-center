@@ -275,15 +275,34 @@ export default class HarnessExtension extends Extension {
             await shotActor('04-updates-reboot', menu());
         });
 
-        // 3. Tab 2 — Hardware (Fans, Power, AlienFX Lights)
-        await test('Tab 2: Hardware', 'Hardware tab renders live fans, power, & AlienFX lights and executes controls', async () => {
+        // 3. Tab 2 — Hardware (Fans + 70°C Temp Guard + Apply, Power, AlienFX Lights)
+        await test('Tab 2: Hardware', 'Hardware tab renders live fans, Temp Guard, Apply, power & AlienFX lights', async () => {
             ind.selectTab('hardware');
             await sleep(900);
             await shotActor('05-hardware-fans', menu());
             const hwTxt = collectLabels(menu()).join(' ');
             assert(hwTxt.includes('RPM') || hwTxt.includes('Fan'), `Hardware tab missing fan controls: ${hwTxt.slice(0, 260)}`);
+            assert(hwTxt.includes('Max Temp Guard'), `Hardware tab missing Max Temp Guard card: ${hwTxt.slice(0, 260)}`);
 
-            // Test a fan action button (e.g., Max / Auto / Boost / +)
+            // Click 70°C Temp Guard preset
+            const cap70Btn = findButton(menu(), /^70°C$/);
+            assert(cap70Btn !== null, '70°C Max Temp Guard button not found');
+            clickBtn(cap70Btn);
+            await sleep(400);
+            assert(hwActions().some(l => l.includes('temp-cap') && l.includes('70')), `Expected temp-cap 70 in hw-actions.log: ${hwActions().join(' ; ')}`);
+
+            // Click per-fan explicit Apply button (Fan 1 is Boost & Fan 3 is RPM in fake-hw default)
+            const applyBtn = findButton(menu(), /^Apply$/);
+            assert(applyBtn !== null, 'Per-fan Apply button not found');
+            clickBtn(applyBtn);
+            await sleep(400);
+
+            // Test All MAX (G-Mode) and All Auto
+            const maxAllBtn = findButton(menu(), /All MAX|G-MODE MAX/i);
+            if (maxAllBtn) {
+                clickBtn(maxAllBtn);
+                await sleep(450);
+            }
             const autoAllBtn = findButton(menu(), /All Auto|Auto All/i);
             if (autoAllBtn) {
                 clickBtn(autoAllBtn);
