@@ -128,6 +128,8 @@ function removeLeftovers(uuid) {
     }
 }
 
+const _indicatorClasses = new Map();
+
 export async function createIndicator(ext, buildTag = '0') {
     const q = `?v=${encodeURIComponent(buildTag)}`;
     const [widgetsMod, updatesMod, optimizeMod, hwMod] = await Promise.all([
@@ -147,15 +149,17 @@ export async function createIndicator(ext, buildTag = '0') {
 
     removeLeftovers(ext?.uuid || 'ai-control@danielmapar');
 
-    const AiControlIndicator = GObject.registerClass({
-        GTypeName: `AiControlIndicator_${UID}`,
-    }, class AiControlIndicator extends PanelMenu.Button {
-        _init() {
-            super._init(0.5, 'AI Fedora Control Center', false);
+    let AiControlIndicator = _indicatorClasses.get(UID);
+    if (!AiControlIndicator) {
+        AiControlIndicator = GObject.registerClass({
+            GTypeName: `AiControlIndicator_${UID}`,
+        }, class AiControlIndicator extends PanelMenu.Button {
+            _init(extension) {
+                super._init(0.5, 'AI Fedora Control Center', false);
 
-            this._ext = ext;
-            this._destroyed = false;
-            this._activeTab = 'updates';
+                this._ext = extension;
+                this._destroyed = false;
+                this._activeTab = 'updates';
 
             this._updSnap = readJsonFile(UPDATER_SNAP);
             this._hwSnap = readJsonFile(HW_SNAP);
@@ -178,7 +182,7 @@ export async function createIndicator(ext, buildTag = '0') {
 
             // --- Top-bar panel button ---
             const panelBox = hbox('ac-panel-box', {y_align: ALIGN.CENTER});
-            this._panelIcon = loadIcon(ext, PANEL_ICON, 'ac-panel-icon');
+            this._panelIcon = loadIcon(this._ext, PANEL_ICON, 'ac-panel-icon');
             this._panelBadge = new St.Widget({
                 style_class: 'ac-panel-badge',
                 y_align: ALIGN.START,
@@ -223,7 +227,7 @@ export async function createIndicator(ext, buildTag = '0') {
                     x_expand: true,
                 });
                 const inner = hbox('ac-tab-inner', {x_align: ALIGN.CENTER, y_align: ALIGN.CENTER});
-                const ico = loadIcon(ext, t, 'ac-tab-icon');
+                const ico = loadIcon(this._ext, t, 'ac-tab-icon');
                 const lab = lbl(t.name, 'ac-tab-label', {y_align: ALIGN.CENTER});
                 const dot = new St.Widget({
                     style_class: 'ac-tab-dot',
@@ -267,7 +271,7 @@ export async function createIndicator(ext, buildTag = '0') {
             // Instantiate the 3 tabs
             const scheduleFit = () => this._scheduleFit();
             this._updatesTab = updatesMod.createUpdatesTab({
-                ext,
+                ext: this._ext,
                 launchUpdaterTerminal: (args, title) => this._launchUpdaterTerminal(args, title),
                 triggerRefresh: force => this.refreshAll(force),
                 scheduleFit,
@@ -275,10 +279,10 @@ export async function createIndicator(ext, buildTag = '0') {
 
             if (hwMod?.createHardwareTab) {
                 this._hardwareTab = hwMod.createHardwareTab({
-                    ext,
+                    ext: this._ext,
                     uid: UID,
                     runHwCmd: args => this.runHwCmd(args),
-                    loadIcon: (spec, cls) => loadIcon(ext, spec, cls),
+                    loadIcon: (spec, cls) => loadIcon(this._ext, spec, cls),
                     scheduleFit,
                 });
             } else {
@@ -294,7 +298,7 @@ export async function createIndicator(ext, buildTag = '0') {
             }
 
             this._optimizeTab = optimizeMod.createOptimizeTab({
-                ext,
+                ext: this._ext,
                 runHwCmd: args => this.runHwCmd(args),
                 launchUpdaterTerminal: (args, title) => this._launchUpdaterTerminal(args, title),
                 scheduleFit,
@@ -932,7 +936,9 @@ export async function createIndicator(ext, buildTag = '0') {
             }
             super.destroy();
         }
-    });
+        });
+        _indicatorClasses.set(UID, AiControlIndicator);
+    }
 
-    return new AiControlIndicator();
+    return new AiControlIndicator(ext);
 }

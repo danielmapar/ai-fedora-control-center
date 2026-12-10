@@ -420,13 +420,22 @@ export default class HarnessExtension extends Extension {
             ind.destroy();
             await sleep(300);
 
+            // Simulate screen lock/unlock (same buildTag '2' destroyed & re-enabled)
             const ind2 = await this._load('2');
             await sleep(400);
             ind2.menu.open(false);
-            await sleep(500);
+            await sleep(400);
             assert(ind2.menu.isOpen === true, 'Hot-reloaded ?v=2 indicator failed to open');
             ind2.destroy();
+            await sleep(250);
+
+            const ind2Reenabled = await this._load('2');
             await sleep(300);
+            ind2Reenabled.menu.open(false);
+            await sleep(350);
+            assert(ind2Reenabled.menu.isOpen === true, 'Same-tag re-enable (lock/unlock) failed to open');
+            ind2Reenabled.destroy();
+            await sleep(250);
         });
 
         write(`${OUT}/e2e-results.json`, JSON.stringify(results, null, 2));
