@@ -517,7 +517,8 @@ impl ControlEngine {
             st.cfg.data.fans.insert(fan, entry);
         }
         if (matches!(mode, FanMode::Boost | FanMode::Rpm)
-            || (mode == FanMode::Auto && st.hw.gmode_ready()))
+            || (mode == FanMode::Auto && st.hw.gmode_ready())
+            || (mode == FanMode::Max && !st.hw.gmode_ready()))
             && st.cfg.data.power.profile.as_deref() == Some("performance")
             && st
                 .hw
@@ -536,8 +537,7 @@ impl ControlEngine {
                 if st.hw.gmode_ready() {
                     "All fans -> MAX · G-Mode ENGAGED (true jet overdrive)".into()
                 } else {
-                    "All fans -> MAX (255/255) · run sudo ./install.sh --daemon for G-Mode overdrive"
-                        .into()
+                    "All fans -> MAX (255/255 full overdrive)".into()
                 }
             }
             FanMode::Boost => format!(
@@ -550,15 +550,37 @@ impl ControlEngine {
     }
 
     fn cmd_set_temp_cap(st: &mut Inner, max_temp_c: Option<u8>) -> Result<(), String> {
-        let clamped = max_temp_c.map(|c| c.clamp(55, 95));
+        let clamped = max_temp_c.map(|c| c.clamp(40, 95));
         st.cfg.data.power.max_temp_c = clamped;
         if let Some(c) = clamped {
+            // Release any leftover UncapMaxWatts pins that would fight a cool thermal ceiling.
+            if c <= 75 {
+                if st.cfg.data.power.cpu_governor.as_deref() == Some("performance") {
+                    st.cfg.data.power.cpu_governor = None;
+                }
+                if st.cfg.data.power.cpu_epp.as_deref() == Some("performance") {
+                    st.cfg.data.power.cpu_epp = None;
+                }
+                if st.cfg.data.power.hwp_dynamic_boost == Some(true) {
+                    st.cfg.data.power.hwp_dynamic_boost = None;
+                }
+                if !st.hw.gmode_ready()
+                    && st.cfg.data.power.profile.as_deref() == Some("performance")
+                    && st
+                        .hw
+                        .get_profile_choices()
+                        .iter()
+                        .any(|ch| ch == "balanced-performance")
+                {
+                    st.cfg.data.power.profile = Some("balanced-performance".into());
+                }
+            }
             // Also hint BIOS TCC if within 0..15 offset range (best-effort; BIOS may lock it).
             if (85..=100).contains(&c) {
                 let _ = st.hw.set_tcc_offset_c(100 - c);
             }
             st.last_action_note = Some(format!(
-                "Thermal Guard locked <= {c}°C (RAPL + Turbo + G-Mode fan protection)"
+                "Thermal Guard locked <= {c}°C (P-State + RAPL + Turbo + Max Fans)"
             ));
         } else {
             st.last_action_note = Some("Thermal Guard disabled".into());
@@ -704,7 +726,7 @@ impl ControlEngine {
                 {
                     return Self::cmd_set_temp_cap(st, None);
                 }
-                let v = parse_u32(&value, field)?.clamp(55, 95) as u8;
+                let v = parse_u32(&value, field)?.clamp(40, 95) as u8;
                 return Self::cmd_set_temp_cap(st, Some(v));
             }
             other => return Err(format!("unknown power field '{other}'")),
@@ -717,7 +739,7 @@ impl ControlEngine {
     }
 
     fn cmd_uncap_max_watts(st: &mut Inner) -> Result<(), String> {
-        // Explicitly unleashing max watts clears any active low-temp ceiling guard.
+        // Explicitly unleashing max watts clears any active low-temp ceiling guard and restores P-states.
         st.cfg.data.power.max_temp_c = None;
         st.cpu_guard_tier = 0;
         st.gpu_guard_tier = 0;
@@ -725,6 +747,13 @@ impl ControlEngine {
         st.guard_gmode = false;
         st.guard_baseline_pl_applied = false;
         st.thermal_guard_note = None;
+        let _ = st.hw.set_max_perf_pct(100);
+        if let Some(min_p) = st.defaults.min_perf_pct {
+            let _ = st.hw.set_min_perf_pct(min_p);
+        }
+        if let Some(win) = st.defaults.cpu_pl1_window_us {
+            let _ = st.hw.set_cpu_pl1_window_us(win);
+        }
 
         let mut errors = Vec::new();
         if st.hw.get_profile_choices().iter().any(|c| c == "performance") {
@@ -817,6 +846,7 @@ impl ControlEngine {
         st.guard_gmode = false;
         st.guard_baseline_pl_applied = false;
         st.thermal_guard_note = None;
+        Self::restore_guard_released_power(st);
         if st.hw.get_profile_choices().iter().any(|c| c == "balanced") {
             let _ = st.hw.set_profile("balanced");
         } else if let Some(ref p) = st.defaults.profile {
@@ -829,9 +859,10 @@ impl ControlEngine {
         Ok(())
     }
 
-    /// Closed-loop software Thermal Guard enforcing `max_temp_c` even when Dell BIOS locks Intel TCC.
-    /// Layers proactive fan floor + G-Mode blast + Intel RAPL MSR/MMIO PL1/PL2 clamping + `no_turbo`
-    /// + EPP + NVIDIA NVML power clamping with clean hysteresis so temps stay <= `max_temp_c`.
+    /// Closed-loop software Thermal Guard enforcing `max_temp_c` (40..=95°C) even when Dell BIOS
+    /// locks Intel TCC. Layers proactive fan overdrive + `powersave` governor + `intel_pstate`
+    /// `max_perf_pct`/`min_perf_pct` frequency clamping + 1s RAPL MSR/MMIO PL1/PL2 clamping +
+    /// `no_turbo` + EPP + NVIDIA NVML power clamping with clean hysteresis.
     fn apply_thermal_guard(st: &mut Inner, force: bool) {
         let Some(cap_u8) = st.cfg.data.power.max_temp_c else {
             let was_active = st.cpu_guard_tier > 0
@@ -852,6 +883,7 @@ impl ControlEngine {
         };
 
         let cap = cap_u8 as f32;
+        let ultra_cool = cap_u8 <= 60;
         let (cpu_temp_c, _) = st.hw.cpu_temp_and_crit();
         let gpu_snap = st.hw.read_gpu();
         let gpu_temp_c = gpu_snap.as_ref().and_then(|g| g.temp_c);
@@ -860,17 +892,18 @@ impl ControlEngine {
             (c, g) => c.or(g),
         };
 
-        // 1. Continuous proactive fan floor & G-Mode overdrive trigger
+        // 1. Continuous proactive fan floor & overdrive trigger
         if let Some(t) = hot {
             if t >= cap - 2.0 {
                 st.guard_fan_floor = 255;
                 st.guard_gmode = true;
             } else if t >= cap - 8.0 {
                 let frac = ((t - (cap - 8.0)) / 6.0).clamp(0.0, 1.0);
-                st.guard_fan_floor = (115.0 + frac * 140.0).round() as u8;
+                let floor = if ultra_cool { 160.0 } else { 115.0 };
+                st.guard_fan_floor = (floor + frac * (255.0 - floor)).round() as u8;
                 st.guard_gmode = st.guard_gmode && t > cap - 5.0;
             } else if st.guard_fan_floor > 0 && t > cap - 11.0 {
-                st.guard_fan_floor = 75;
+                st.guard_fan_floor = if ultra_cool { 110 } else { 75 };
                 st.guard_gmode = false;
             } else {
                 st.guard_fan_floor = 0;
@@ -878,19 +911,25 @@ impl ControlEngine {
             }
         }
 
-        // 2. CPU Power / Turbo / EPP thermal clamping (bypasses locked Dell TCC MSR!)
+        // 2. CPU P-State / Governor / Turbo / RAPL thermal clamping (bypasses locked Dell TCC!)
         let prev_cpu_tier = st.cpu_guard_tier;
         if let Some(cpu) = cpu_temp_c {
-            let next_tier = if cpu >= cap - 1.0 {
-                3
+            let next_tier = if cpu >= cap + 3.0 {
+                4
+            } else if cpu >= cap - 1.0 {
+                if prev_cpu_tier == 4 && cpu > cap + 0.5 {
+                    4
+                } else {
+                    3
+                }
             } else if cpu >= cap - 3.0 {
-                if prev_cpu_tier == 3 && cpu > cap - 3.5 {
+                if prev_cpu_tier >= 3 && cpu > cap - 3.5 {
                     3
                 } else {
                     2
                 }
             } else if cpu >= cap - 6.0 {
-                if prev_cpu_tier == 3 && cpu > cap - 3.5 {
+                if prev_cpu_tier >= 3 && cpu > cap - 3.5 {
                     3
                 } else if prev_cpu_tier >= 2 && cpu > cap - 5.5 {
                     2
@@ -912,39 +951,99 @@ impl ControlEngine {
 
             let user_pl1 = st.cfg.data.power.cpu_pl1_w.unwrap_or(st.hw.cpu_pl_max_w());
             let user_pl2 = st.cfg.data.power.cpu_pl2_w.unwrap_or(st.hw.cpu_pl_max_w());
+            let gov_choices = st.hw.governor_choices();
             let epp_choices = st.hw.epp_choices();
+            let has_powersave = gov_choices.iter().any(|g| g == "powersave");
 
             match next_tier {
-                3 => {
-                    let pl1 = user_pl1.min(18);
-                    let pl2 = user_pl2.min(22);
-                    let _ = st.hw.set_cpu_pl_watts(0, pl1);
-                    let _ = st.hw.set_cpu_pl_watts(1, pl2);
+                4 => {
+                    // Ultra-freeze ceiling: ~800 MHz (16% P-state) + 8W/10W (or 14W/18W) + 1s RAPL window
+                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                        (8, 10, 16)
+                    } else {
+                        (14, 18, 28)
+                    };
+                    if has_powersave {
+                        let _ = st.hw.set_governor("powersave");
+                    }
+                    let _ = st.hw.set_min_perf_pct(8);
+                    let _ = st.hw.set_max_perf_pct(perf_cap);
                     let _ = st.hw.set_turbo_enabled(false);
+                    let _ = st.hw.set_hwp_dynamic_boost(false);
+                    let _ = st.hw.set_cpu_pl1_window_us(1_000_000);
+                    let _ = st.hw.set_cpu_pl_watts(0, user_pl1.min(pl1_cap));
+                    let _ = st.hw.set_cpu_pl_watts(1, user_pl2.min(pl2_cap));
                     if epp_choices.iter().any(|e| e == "power") {
                         let _ = st.hw.set_epp("power");
                     }
                     st.guard_fan_floor = 255;
                     st.guard_gmode = true;
+                    st.guard_baseline_pl_applied = true;
+                }
+                3 => {
+                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                        (12, 15, 24)
+                    } else {
+                        (18, 22, 42)
+                    };
+                    if has_powersave {
+                        let _ = st.hw.set_governor("powersave");
+                    }
+                    let _ = st.hw.set_min_perf_pct(8);
+                    let _ = st.hw.set_max_perf_pct(perf_cap);
+                    let _ = st.hw.set_turbo_enabled(false);
+                    let _ = st.hw.set_hwp_dynamic_boost(false);
+                    let _ = st.hw.set_cpu_pl1_window_us(1_000_000);
+                    let _ = st.hw.set_cpu_pl_watts(0, user_pl1.min(pl1_cap));
+                    let _ = st.hw.set_cpu_pl_watts(1, user_pl2.min(pl2_cap));
+                    if epp_choices.iter().any(|e| e == "power") {
+                        let _ = st.hw.set_epp("power");
+                    }
+                    st.guard_fan_floor = 255;
+                    st.guard_gmode = true;
+                    st.guard_baseline_pl_applied = true;
                 }
                 2 => {
-                    let pl1 = user_pl1.min(28);
-                    let pl2 = user_pl2.min(35);
-                    let _ = st.hw.set_cpu_pl_watts(0, pl1);
-                    let _ = st.hw.set_cpu_pl_watts(1, pl2);
+                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                        (18, 22, 34)
+                    } else {
+                        (28, 35, 58)
+                    };
+                    if has_powersave {
+                        let _ = st.hw.set_governor("powersave");
+                    }
+                    let _ = st.hw.set_min_perf_pct(8);
+                    let _ = st.hw.set_max_perf_pct(perf_cap);
                     let _ = st.hw.set_turbo_enabled(false);
-                    if epp_choices.iter().any(|e| e == "balance_power") {
-                        let _ = st.hw.set_epp("balance_power");
+                    let _ = st.hw.set_hwp_dynamic_boost(false);
+                    let _ = st.hw.set_cpu_pl1_window_us(1_000_000);
+                    let _ = st.hw.set_cpu_pl_watts(0, user_pl1.min(pl1_cap));
+                    let _ = st.hw.set_cpu_pl_watts(1, user_pl2.min(pl2_cap));
+                    let want_epp = if cap_u8 <= 50 { "power" } else { "balance_power" };
+                    if epp_choices.iter().any(|e| e == want_epp) {
+                        let _ = st.hw.set_epp(want_epp);
                     } else if epp_choices.iter().any(|e| e == "power") {
                         let _ = st.hw.set_epp("power");
                     }
+                    if ultra_cool {
+                        st.guard_fan_floor = 255;
+                    }
+                    st.guard_baseline_pl_applied = true;
                 }
                 1 => {
-                    let pl1 = user_pl1.min(40);
-                    let pl2 = user_pl2.min(55);
-                    let _ = st.hw.set_cpu_pl_watts(0, pl1);
-                    let _ = st.hw.set_cpu_pl_watts(1, pl2);
-                    if prev_cpu_tier >= 2 {
+                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                        (24, 30, 44)
+                    } else {
+                        (38, 50, 78)
+                    };
+                    if has_powersave {
+                        let _ = st.hw.set_governor("powersave");
+                    }
+                    let _ = st.hw.set_min_perf_pct(8);
+                    let _ = st.hw.set_max_perf_pct(perf_cap);
+                    if ultra_cool {
+                        let _ = st.hw.set_turbo_enabled(false);
+                    } else if prev_cpu_tier >= 2 {
                         let want_turbo = st
                             .cfg
                             .data
@@ -954,34 +1053,69 @@ impl ControlEngine {
                             .unwrap_or(true);
                         let _ = st.hw.set_turbo_enabled(want_turbo);
                     }
+                    let _ = st.hw.set_cpu_pl1_window_us(1_000_000);
+                    let _ = st.hw.set_cpu_pl_watts(0, user_pl1.min(pl1_cap));
+                    let _ = st.hw.set_cpu_pl_watts(1, user_pl2.min(pl2_cap));
                     if epp_choices.iter().any(|e| e == "balance_power") {
                         let _ = st.hw.set_epp("balance_power");
                     }
+                    st.guard_baseline_pl_applied = true;
                 }
                 _ => {
-                    if prev_cpu_tier > 0 {
-                        Self::restore_guard_released_power(st);
-                    }
-                    // Baseline anti-spike shield for strict <=75°C caps: prevents instant 165W
-                    // bursts from overshooting 70°C between control ticks while preserving full speed.
-                    if cap_u8 <= 75 {
+                    if ultra_cool {
+                        // Steady cool posture for <= 60°C caps (prevents turbo heat spikes even from idle)
+                        if has_powersave && (force || st.hw.get_governor().as_deref() != Some("powersave")) {
+                            let _ = st.hw.set_governor("powersave");
+                        }
+                        if force || st.hw.get_min_perf_pct() != Some(8) {
+                            let _ = st.hw.set_min_perf_pct(8);
+                        }
+                        if force || st.hw.get_max_perf_pct().is_none_or(|p| p > 55) {
+                            let _ = st.hw.set_max_perf_pct(55);
+                        }
+                        if force || st.hw.get_turbo_enabled() != Some(false) {
+                            let _ = st.hw.set_turbo_enabled(false);
+                        }
+                        let _ = st.hw.set_cpu_pl1_window_us(2_000_000);
+                        let cap_pl1 = user_pl1.min(30);
+                        let cap_pl2 = user_pl2.min(40);
                         let (msr1, msr2) = st.hw.get_cpu_pl_msr();
                         let (mmio1, mmio2) = st.hw.get_cpu_pl_mmio();
-                        let cap_pl1 = user_pl1.min(55);
-                        let cap_pl2 = user_pl2.min(75);
-                        if force
-                            || msr1.is_some_and(|w| w > cap_pl1)
-                            || mmio1.is_some_and(|w| w > cap_pl1)
-                        {
+                        if force || msr1.is_some_and(|w| w > cap_pl1) || mmio1.is_some_and(|w| w > cap_pl1) {
                             let _ = st.hw.set_cpu_pl_watts(0, cap_pl1);
-                            st.guard_baseline_pl_applied = true;
                         }
-                        if force
-                            || msr2.is_some_and(|w| w > cap_pl2)
-                            || mmio2.is_some_and(|w| w > cap_pl2)
-                        {
+                        if force || msr2.is_some_and(|w| w > cap_pl2) || mmio2.is_some_and(|w| w > cap_pl2) {
                             let _ = st.hw.set_cpu_pl_watts(1, cap_pl2);
-                            st.guard_baseline_pl_applied = true;
+                        }
+                        if epp_choices.iter().any(|e| e == "balance_power") {
+                            let _ = st.hw.set_epp("balance_power");
+                        }
+                        st.guard_baseline_pl_applied = true;
+                    } else {
+                        if prev_cpu_tier > 0 {
+                            Self::restore_guard_released_power(st);
+                        }
+                        // Baseline anti-spike shield for <=75°C caps: prevents instant 165W
+                        // bursts from overshooting 70°C between control ticks while preserving speed.
+                        if cap_u8 <= 75 {
+                            let (msr1, msr2) = st.hw.get_cpu_pl_msr();
+                            let (mmio1, mmio2) = st.hw.get_cpu_pl_mmio();
+                            let cap_pl1 = user_pl1.min(55);
+                            let cap_pl2 = user_pl2.min(75);
+                            if force
+                                || msr1.is_some_and(|w| w > cap_pl1)
+                                || mmio1.is_some_and(|w| w > cap_pl1)
+                            {
+                                let _ = st.hw.set_cpu_pl_watts(0, cap_pl1);
+                                st.guard_baseline_pl_applied = true;
+                            }
+                            if force
+                                || msr2.is_some_and(|w| w > cap_pl2)
+                                || mmio2.is_some_and(|w| w > cap_pl2)
+                            {
+                                let _ = st.hw.set_cpu_pl_watts(1, cap_pl2);
+                                st.guard_baseline_pl_applied = true;
+                            }
                         }
                     }
                 }
@@ -1010,6 +1144,8 @@ impl ControlEngine {
                 let target_w = if next_gpu == 2 {
                     st.guard_fan_floor = 255;
                     st.guard_gmode = true;
+                    if ultra_cool { 45 } else { 60 }
+                } else if ultra_cool {
                     60
                 } else {
                     85
@@ -1028,12 +1164,30 @@ impl ControlEngine {
         }
 
         // 4. Human-readable telemetry status note
-        st.thermal_guard_note = Some(if st.cpu_guard_tier >= 3 {
-            format!("Hard clamp <= {cap_u8}°C (18W · Turbo OFF · G-Mode)")
+        st.thermal_guard_note = Some(if st.cpu_guard_tier >= 4 {
+            if ultra_cool {
+                format!("Ultra-cool <= {cap_u8}°C (8W · 16% P-State · Turbo OFF · Max Fans)")
+            } else {
+                format!("Ultra-clamp <= {cap_u8}°C (14W · 28% P-State · Turbo OFF · Max Fans)")
+            }
+        } else if st.cpu_guard_tier == 3 {
+            if ultra_cool {
+                format!("Hard clamp <= {cap_u8}°C (12W · 24% P-State · Turbo OFF · Max Fans)")
+            } else {
+                format!("Hard clamp <= {cap_u8}°C (18W · 42% P-State · Turbo OFF · Max Fans)")
+            }
         } else if st.cpu_guard_tier == 2 {
-            format!("Holding <= {cap_u8}°C (28W · Turbo OFF)")
+            if ultra_cool {
+                format!("Holding <= {cap_u8}°C (18W · 34% P-State · Turbo OFF)")
+            } else {
+                format!("Holding <= {cap_u8}°C (28W · 58% P-State · Turbo OFF)")
+            }
         } else if st.cpu_guard_tier == 1 {
-            format!("Cooling <= {cap_u8}°C (40W · Fans ramped)")
+            if ultra_cool {
+                format!("Cooling <= {cap_u8}°C (24W · 44% P-State · Fans ramped)")
+            } else {
+                format!("Cooling <= {cap_u8}°C (38W · Fans ramped)")
+            }
         } else if st.gpu_guard_tier > 0 {
             format!("GPU clamped <= {cap_u8}°C")
         } else if st.guard_fan_floor > 0 {
@@ -1041,6 +1195,8 @@ impl ControlEngine {
                 "Pre-cooling <= {cap_u8}°C (fan floor {}%)",
                 raw_to_pct(st.guard_fan_floor)
             )
+        } else if ultra_cool {
+            format!("Armed <= {cap_u8}°C (cool · 55% P-State · Turbo OFF)")
         } else {
             format!("Armed <= {cap_u8}°C (cool)")
         });
@@ -1053,6 +1209,27 @@ impl ControlEngine {
         if let Some(w) = st.cfg.data.power.cpu_pl2_w.or(st.defaults.cpu_pl2_w) {
             let _ = st.hw.set_cpu_pl_watts(1, w);
         }
+        if let Some(win) = st.defaults.cpu_pl1_window_us {
+            let _ = st.hw.set_cpu_pl1_window_us(win);
+        }
+        if let Some(max_p) = st.defaults.max_perf_pct {
+            let _ = st.hw.set_max_perf_pct(max_p);
+        } else {
+            let _ = st.hw.set_max_perf_pct(100);
+        }
+        if let Some(min_p) = st.defaults.min_perf_pct {
+            let _ = st.hw.set_min_perf_pct(min_p);
+        }
+        if let Some(ref gov) = st
+            .cfg
+            .data
+            .power
+            .cpu_governor
+            .clone()
+            .or_else(|| st.defaults.cpu_governor.clone())
+        {
+            let _ = st.hw.set_governor(gov);
+        }
         if let Some(t) = st
             .cfg
             .data
@@ -1062,7 +1239,23 @@ impl ControlEngine {
         {
             let _ = st.hw.set_turbo_enabled(t);
         }
-        if let Some(ref epp) = st.cfg.data.power.cpu_epp.clone().or_else(|| st.defaults.cpu_epp.clone()) {
+        if let Some(hwp) = st
+            .cfg
+            .data
+            .power
+            .hwp_dynamic_boost
+            .or(st.defaults.hwp_dynamic_boost)
+        {
+            let _ = st.hw.set_hwp_dynamic_boost(hwp);
+        }
+        if let Some(ref epp) = st
+            .cfg
+            .data
+            .power
+            .cpu_epp
+            .clone()
+            .or_else(|| st.defaults.cpu_epp.clone())
+        {
             let _ = st.hw.set_epp(epp);
         }
         if st.hw.probe_gpu_writable()
@@ -1093,11 +1286,11 @@ impl ControlEngine {
             .into_iter()
             .find(|c| choices.iter().any(|ch| ch == c));
 
-        // Coordinate Alienware WMAX G-Mode (`performance` + `force_gmode=1`) vs per-fan `fanN_boost`:
-        // - Under G-Mode (`all_max` or Thermal Guard critical blast with `force_gmode=1`), writing
-        //   `performance` triggers Dell WMAX 0xAB full jet-engine fan overdrive across all 4 fans.
-        // - Outside G-Mode, `performance` makes Dell x17 R2 EC ignore `fanN_boost`, so individual
-        //   Boost/RPM channels (or All MAX before G-Mode reload) use `balanced-performance`.
+        // Coordinate Alienware WMAX platform_profile with fan boost:
+        // - If true G-Mode (`force_gmode=1` on G-Series) is armed, `performance` engages G-Mode.
+        // - Otherwise (e.g. Alienware x17 R2 where `performance` = 0xA4 fixed quiet table that
+        //   ignores `fanN_boost`), any manual fan boost/MAX or Thermal Guard fan ramp MUST run
+        //   under `balanced-performance` (0xA1) so Dell EC honors `fan1..4_boost = 0..255`!
         let want_gmode = (all_max || st.guard_gmode) && gmode_ready && has_perf;
         if want_gmode {
             if !st.gmode_engaged || st.hw.get_profile().as_deref() != Some("performance") {
@@ -1113,8 +1306,9 @@ impl ControlEngine {
                         .or_else(|| fallback_manual_prof.map(str::to_string));
                     st.pre_gmode_profile = cur;
                 }
-                let _ = st.hw.set_profile_force("performance");
-                st.gmode_engaged = true;
+                if st.hw.set_profile_force("performance").is_ok() {
+                    st.gmode_engaged = true;
+                }
             }
         } else if st.gmode_engaged {
             let restore = if any_manual && !all_max {
@@ -1133,7 +1327,9 @@ impl ControlEngine {
                 let _ = st.hw.set_profile(prof);
             }
             st.gmode_engaged = false;
-        } else if any_manual && st.hw.get_profile().as_deref() == Some("performance") {
+        } else if (any_manual || st.guard_fan_floor > 0)
+            && st.hw.get_profile().as_deref() == Some("performance")
+        {
             if let Some(prof) = fallback_manual_prof {
                 let _ = st.hw.set_profile(prof);
             }
@@ -1183,7 +1379,7 @@ impl ControlEngine {
 
     fn apply_power(st: &mut Inner, force: bool) {
         let p = st.cfg.data.power.clone();
-        let cpu_clamped = st.cpu_guard_tier > 0;
+        let cpu_clamped = st.cpu_guard_tier > 0 || p.max_temp_c.is_some_and(|c| c <= 60);
         let gpu_clamped = st.gpu_guard_tier > 0;
         let anti_spike_cap = p.max_temp_c.is_some_and(|c| c <= 75);
 
@@ -1225,21 +1421,19 @@ impl ControlEngine {
                 }
                 st.managed_pl2 = false;
             }
-        }
 
-        if let Some(ref gov) = p.cpu_governor {
-            if force || st.hw.get_governor().as_deref() != Some(gov.as_str()) {
-                let _ = st.hw.set_governor(gov);
+            if let Some(ref gov) = p.cpu_governor {
+                if force || st.hw.get_governor().as_deref() != Some(gov.as_str()) {
+                    let _ = st.hw.set_governor(gov);
+                }
+                st.managed_gov = true;
+            } else if st.managed_gov {
+                if let Some(ref d) = st.defaults.cpu_governor {
+                    let _ = st.hw.set_governor(d);
+                }
+                st.managed_gov = false;
             }
-            st.managed_gov = true;
-        } else if st.managed_gov {
-            if let Some(ref d) = st.defaults.cpu_governor {
-                let _ = st.hw.set_governor(d);
-            }
-            st.managed_gov = false;
-        }
 
-        if !cpu_clamped {
             if let Some(ref epp) = p.cpu_epp {
                 if force || st.hw.get_epp().as_deref() != Some(epp.as_str()) {
                     let _ = st.hw.set_epp(epp);
@@ -1263,18 +1457,18 @@ impl ControlEngine {
                 }
                 st.managed_turbo = false;
             }
-        }
 
-        if let Some(hwp) = p.hwp_dynamic_boost {
-            if force || st.hw.get_hwp_dynamic_boost() != Some(hwp) {
-                let _ = st.hw.set_hwp_dynamic_boost(hwp);
+            if let Some(hwp) = p.hwp_dynamic_boost {
+                if force || st.hw.get_hwp_dynamic_boost() != Some(hwp) {
+                    let _ = st.hw.set_hwp_dynamic_boost(hwp);
+                }
+                st.managed_hwp = true;
+            } else if st.managed_hwp {
+                if let Some(d) = st.defaults.hwp_dynamic_boost {
+                    let _ = st.hw.set_hwp_dynamic_boost(d);
+                }
+                st.managed_hwp = false;
             }
-            st.managed_hwp = true;
-        } else if st.managed_hwp {
-            if let Some(d) = st.defaults.hwp_dynamic_boost {
-                let _ = st.hw.set_hwp_dynamic_boost(d);
-            }
-            st.managed_hwp = false;
         }
 
         if let Some(tcc) = p.tcc_offset_c {

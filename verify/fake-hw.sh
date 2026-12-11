@@ -326,7 +326,7 @@ def main():
             st["power"]["thermal_guard_note"] = None
             st["last_action_note"] = "Thermal Guard disabled"
         else:
-            cap = max(55, min(95, int(raw_v.rstrip("c°"))))
+            cap = max(40, min(95, int(raw_v.rstrip("c°"))))
             st["power"]["max_temp_c"] = cap
             st["config"]["power"]["max_temp_c"] = cap
             st["power"]["thermal_guard_active"] = st.get("cpu_temp_c", 0) >= cap - 6

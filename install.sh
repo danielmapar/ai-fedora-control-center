@@ -7,7 +7,7 @@
 #   ./install.sh --all            Build & install user side, then invoke sudo for --daemon
 #   ./install.sh --skip-build     Reuse existing target/release binaries
 #   ./install.sh --no-desktop-link Skip ~/Desktop/update.py symlink
-#   ./install.sh --no-gmode        (with --daemon) Skip alienware_wmi force_gmode=1 live reload
+#   ./install.sh --enable-gmode    (with --daemon, G-Series ONLY) Enable alienware_wmi force_gmode=1
 
 set -euo pipefail
 
@@ -18,7 +18,7 @@ APP_ID="io.github.danielmapar.AiControl"
 MODE="user"
 SKIP_BUILD=0
 DESKTOP_LINK=1
-ENABLE_GMODE=1
+ENABLE_GMODE=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -176,19 +176,32 @@ install_daemon() {
         fi
     done
 
-    if [[ "$ENABLE_GMODE" -eq 1 ]] && command -v modinfo >/dev/null 2>&1 && modinfo alienware_wmi >/dev/null 2>&1; then
-        echo 'options alienware_wmi force_gmode=1' > /etc/modprobe.d/alienware-wmi-gmode.conf
-        echo "    Wrote /etc/modprobe.d/alienware-wmi-gmode.conf (force_gmode=1)"
-        if [[ -d /sys/module/alienware_wmi ]]; then
-            if modprobe -r alienware_wmi && modprobe alienware_wmi force_gmode=1; then
-                sleep 0.5
-                echo "    Live-reloaded alienware_wmi with force_gmode=1 (G-Mode jet overdrive ACTIVE, zero reboot!)"
+    if command -v modinfo >/dev/null 2>&1 && modinfo alienware_wmi >/dev/null 2>&1; then
+        if [[ "$ENABLE_GMODE" -eq 1 ]]; then
+            echo 'options alienware_wmi force_gmode=1' > /etc/modprobe.d/alienware-wmi-gmode.conf
+            echo "    Wrote /etc/modprobe.d/alienware-wmi-gmode.conf (force_gmode=1)"
+            if [[ -d /sys/module/alienware_wmi ]]; then
+                if modprobe -r alienware_wmi && modprobe alienware_wmi force_gmode=1; then
+                    sleep 0.5
+                    echo "    Live-reloaded alienware_wmi with force_gmode=1"
+                else
+                    echo "    Warning: could not live-reload alienware_wmi now; takes effect on next reboot." >&2
+                fi
             else
-                echo "    Warning: could not live-reload alienware_wmi now; force_gmode=1 will take effect on next reboot." >&2
+                modprobe alienware_wmi force_gmode=1 || true
+                sleep 0.5
             fi
-        else
-            modprobe alienware_wmi force_gmode=1 || true
-            sleep 0.5
+        elif [[ -f /etc/modprobe.d/alienware-wmi-gmode.conf ]]; then
+            # Alienware x17 R2 rejects WMAX 0x25 (EBADRQC) when force_gmode=1 is forced;
+            # removing it restores full platform_profile + fan1..4_boost overdrive cleanly.
+            rm -f /etc/modprobe.d/alienware-wmi-gmode.conf
+            echo "    Removed /etc/modprobe.d/alienware-wmi-gmode.conf (restoring native WMAX fan boost)"
+            if [[ -d /sys/module/alienware_wmi ]]; then
+                if modprobe -r alienware_wmi && modprobe alienware_wmi; then
+                    sleep 0.5
+                    echo "    Live-reloaded alienware_wmi in native WMAX boost mode (zero reboot!)"
+                fi
+            fi
         fi
     fi
 
@@ -215,8 +228,8 @@ case "$MODE" in
     all)
         install_user
         echo "==> Elevating for root hardware daemon installation..."
-        if [[ "$ENABLE_GMODE" -eq 0 ]]; then
-            sudo "$0" --daemon --no-gmode
+        if [[ "$ENABLE_GMODE" -eq 1 ]]; then
+            sudo "$0" --daemon --enable-gmode
         else
             sudo "$0" --daemon
         fi

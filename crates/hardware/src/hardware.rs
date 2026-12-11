@@ -90,6 +90,9 @@ pub struct HardwareDefaults {
     pub cpu_epp: Option<String>,
     pub turbo_enabled: Option<bool>,
     pub hwp_dynamic_boost: Option<bool>,
+    pub max_perf_pct: Option<u8>,
+    pub min_perf_pct: Option<u8>,
+    pub cpu_pl1_window_us: Option<u64>,
     pub tcc_offset_c: Option<u8>,
     pub gpu_default_w: Option<u32>,
 }
@@ -554,7 +557,7 @@ impl Hardware {
     }
 
     pub fn set_cpu_pl_watts(&self, idx: u8, watts: u32) -> Result<(), String> {
-        let clamped = watts.clamp(10, self.cpu_pl_max_w);
+        let clamped = watts.clamp(6, self.cpu_pl_max_w);
         let uw = (clamped as u64) * 1_000_000;
         let uw_str = uw.to_string();
         let mut wrote_any = false;
@@ -666,6 +669,53 @@ impl Hardware {
             return Err("intel_pstate/no_turbo not available".into());
         }
         write_sysfs(&p, if enabled { "0" } else { "1" }, self.dry_run)
+    }
+
+    pub fn get_cpu_pl1_window_us(&self) -> Option<u64> {
+        let p = self.rapl_msr_pkg.as_ref()?;
+        read_u64(&p.join("constraint_0_time_window_us"))
+    }
+
+    pub fn set_cpu_pl1_window_us(&self, us: u64) -> Result<(), String> {
+        let clamped = us.clamp(100_000, 60_000_000).to_string();
+        let mut wrote = false;
+        for dir in [&self.rapl_msr_pkg, &self.rapl_mmio_pkg].into_iter().flatten() {
+            let p = dir.join("constraint_0_time_window_us");
+            if p.exists() && write_sysfs(&p, &clamped, self.dry_run).is_ok() {
+                wrote = true;
+            }
+        }
+        if wrote {
+            Ok(())
+        } else {
+            Err("constraint_0_time_window_us not available".into())
+        }
+    }
+
+    pub fn get_max_perf_pct(&self) -> Option<u8> {
+        read_u64(&self.roots.cpu_base.join("intel_pstate/max_perf_pct"))
+            .map(|v| v.clamp(1, 100) as u8)
+    }
+
+    pub fn set_max_perf_pct(&self, pct: u8) -> Result<(), String> {
+        let p = self.roots.cpu_base.join("intel_pstate/max_perf_pct");
+        if !p.exists() {
+            return Err("intel_pstate/max_perf_pct not available".into());
+        }
+        write_sysfs(&p, &pct.clamp(10, 100).to_string(), self.dry_run)
+    }
+
+    pub fn get_min_perf_pct(&self) -> Option<u8> {
+        read_u64(&self.roots.cpu_base.join("intel_pstate/min_perf_pct"))
+            .map(|v| v.clamp(1, 100) as u8)
+    }
+
+    pub fn set_min_perf_pct(&self, pct: u8) -> Result<(), String> {
+        let p = self.roots.cpu_base.join("intel_pstate/min_perf_pct");
+        if !p.exists() {
+            return Err("intel_pstate/min_perf_pct not available".into());
+        }
+        write_sysfs(&p, &pct.clamp(8, 100).to_string(), self.dry_run)
     }
 
     pub fn get_hwp_dynamic_boost(&self) -> Option<bool> {
@@ -906,6 +956,9 @@ impl Hardware {
             cpu_epp: self.get_epp(),
             turbo_enabled: self.get_turbo_enabled(),
             hwp_dynamic_boost: self.get_hwp_dynamic_boost(),
+            max_perf_pct: self.get_max_perf_pct(),
+            min_perf_pct: self.get_min_perf_pct(),
+            cpu_pl1_window_us: self.get_cpu_pl1_window_us(),
             tcc_offset_c: self.get_tcc_offset_c(),
             gpu_default_w: gpu.and_then(|g| g.default_w),
         }

@@ -25,10 +25,10 @@ const FAN_MODES = [
 ];
 
 const TEMP_GUARD_PRESETS = [
+    {val: 45, label: '45°C'},
+    {val: 55, label: '55°C'},
     {val: 65, label: '65°C'},
     {val: 70, label: '70°C'},
-    {val: 75, label: '75°C'},
-    {val: 80, label: '80°C'},
     {val: null, label: 'Off'},
 ];
 
@@ -439,7 +439,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
     }
     guardCard.add_child(guardRow);
     const guardNoteLbl = new St.Label({
-        text: 'Locks CPU/GPU <= ceiling using RAPL, Turbo cut & G-Mode fan blast',
+        text: 'Locks CPU/GPU <= ceiling using P-State, RAPL, Turbo cut & Max Fans',
         style_class: 'ac-hw-card-sub',
     });
     guardNoteLbl.clutter_text.line_wrap = true;
@@ -461,7 +461,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         showFeedback('Applying All Auto (EC control)…');
         runHwCmd(['auto-all']);
     });
-    const allMaxBtn = new St.Button({label: 'All MAX (G-Mode)', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
+    const allMaxBtn = new St.Button({label: 'All MAX (100%)', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
     allMaxBtn.connect('clicked', () => {
         const until = Date.now() + 1500;
         for (const entry of fanCards.values()) {
@@ -473,7 +473,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             entry.slimBar.visible = true;
             entry.slimBar.setValues(1.0, null, 'fire');
         }
-        showFeedback('Engaging All MAX (G-Mode blast)…');
+        showFeedback('Engaging All MAX (255/255 full overdrive)…');
         runHwCmd(['max-all']);
     });
     masterRow.add_child(allAutoBtn);
@@ -1053,10 +1053,9 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         gpuPill.vLbl.text = fmtTemp(snap.gpu_temp_c);
         gpuPill.sLbl.text = fmtWatts(snap.power?.gpu_watts_live);
 
-        // Notice banner (conflicts / read-only / G-Mode hint when MAX requested without force_gmode)
+        // Notice banner (conflicts / read-only)
         const pwr = snap.power ?? {};
         const fans = Array.isArray(snap.fans) ? snap.fans : [];
-        const anyFanMax = fans.some(f => f.mode === 'max');
         const conflicts = Array.isArray(snap.conflicts) ? snap.conflicts : [];
         if (conflicts.length > 0) {
             noticeBox.visible = true;
@@ -1066,10 +1065,6 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             noticeBox.visible = true;
             noticeTitle.text = 'Read-only preview (ai-controld stopped)';
             noticeText.text = 'Run `sudo ./install.sh --daemon` once to enable passwordless hardware, lights & speed control.';
-        } else if (pwr.gmode_ready === false && anyFanMax) {
-            noticeBox.visible = true;
-            noticeTitle.text = 'Enable G-Mode for full jet-engine MAX RPM';
-            noticeText.text = 'Run `sudo ./install.sh --daemon` once to reload alienware_wmi with force_gmode=1 (zero reboot).';
         } else {
             noticeBox.visible = false;
         }
@@ -1101,7 +1096,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
             guardCard.remove_style_class_name('ac-hw-guard-clamping');
             guardBadge.text = 'Off';
             guardBadge.style_class = 'ac-hw-guard-badge';
-            guardNoteLbl.text = 'Select 70°C to enforce a hard ceiling via RAPL, Turbo & G-Mode fans';
+            guardNoteLbl.text = 'Select 45°C–70°C to enforce a hard ceiling via P-State, RAPL & Max Fans';
         }
 
         // Fans sub-tab
@@ -1109,7 +1104,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         allMaxBtn.reactive = !readOnly;
         allMaxBtn.label = pwr.gmode_active
             ? 'G-MODE MAX ACTIVE'
-            : (pwr.gmode_ready ? 'All MAX (G-Mode)' : 'All MAX (255)');
+            : (pwr.gmode_ready ? 'All MAX (G-Mode)' : 'All MAX (100%)');
         const sig = fans.map(f => f.index).join(',');
         if (sig !== fanSig) {
             fanSig = sig;

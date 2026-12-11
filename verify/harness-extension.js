@@ -284,11 +284,17 @@ export default class HarnessExtension extends Extension {
             assert(hwTxt.includes('RPM') || hwTxt.includes('Fan'), `Hardware tab missing fan controls: ${hwTxt.slice(0, 260)}`);
             assert(hwTxt.includes('Max Temp Guard'), `Hardware tab missing Max Temp Guard card: ${hwTxt.slice(0, 260)}`);
 
-            // Click 70°C Temp Guard preset
+            // Click 45°C & 70°C Temp Guard presets
+            const cap45Btn = findButton(menu(), /^45°C$/);
+            assert(cap45Btn !== null, '45°C Max Temp Guard button not found');
+            clickBtn(cap45Btn);
+            await sleep(350);
+            assert(hwActions().some(l => l.includes('temp-cap') && l.includes('45')), `Expected temp-cap 45 in hw-actions.log: ${hwActions().join(' ; ')}`);
+
             const cap70Btn = findButton(menu(), /^70°C$/);
             assert(cap70Btn !== null, '70°C Max Temp Guard button not found');
             clickBtn(cap70Btn);
-            await sleep(400);
+            await sleep(350);
             assert(hwActions().some(l => l.includes('temp-cap') && l.includes('70')), `Expected temp-cap 70 in hw-actions.log: ${hwActions().join(' ; ')}`);
 
             // Click per-fan explicit Apply button (Fan 1 is Boost & Fan 3 is RPM in fake-hw default)

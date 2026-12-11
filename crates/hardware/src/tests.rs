@@ -100,6 +100,7 @@ impl TempFixture {
         write(&rapl_msr.join("enabled"), "1");
         write(&rapl_msr.join("constraint_0_power_limit_uw"), "45000000");
         write(&rapl_msr.join("constraint_1_power_limit_uw"), "65000000");
+        write(&rapl_msr.join("constraint_0_time_window_us"), "28000000");
         write(&rapl_msr.join("constraint_0_max_power_uw"), "45000000");
         write(&rapl_msr.join("energy_uj"), "1000000000");
         write(&rapl_msr.join("max_energy_range_uj"), "262143328850");
@@ -132,6 +133,8 @@ impl TempFixture {
         fs::create_dir_all(&pstate).unwrap();
         write(&pstate.join("no_turbo"), "0");
         write(&pstate.join("hwp_dynamic_boost"), "0");
+        write(&pstate.join("max_perf_pct"), "100");
+        write(&pstate.join("min_perf_pct"), "50");
 
         let ps = root.join("power_supply");
         let ac = ps.join("ACAD");
@@ -639,4 +642,48 @@ fn gmode_engages_on_all_max_and_releases_for_individual_fan_control() {
     for i in 1..=4 {
         assert_eq!(fx.read(&format!("hwmon/hwmon4/fan{i}_boost")), "0");
     }
+}
+
+#[test]
+fn thermal_guard_45c_ultra_cool_clamps_pstate_governor_and_watts() {
+    let fx = TempFixture::new("thermal_guard_45c");
+    // Start uncapped in performance mode (the exact worst-case real-world state)
+    fx.write_rel("acpi/platform_profile", "performance");
+    fx.write_rel("cpu/cpu0/cpufreq/scaling_governor", "performance");
+    fx.write_rel("hwmon/hwmon10/temp1_input", "52000");
+
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+    let snap = eng.handle_request(Request::SetTempCap {
+        max_temp_c: Some(45),
+    });
+    assert!(snap.ok, "unexpected error: {:?}", snap.error);
+    assert_eq!(snap.power.max_temp_c, Some(45));
+    assert!(snap.power.thermal_guard_active);
+    // Must switch off `performance` to `balanced-performance` so Dell x17 R2 EC honors fan_boost=255!
+    assert_eq!(fx.read("acpi/platform_profile"), "balanced-performance");
+    assert_eq!(fx.read("cpu/cpu0/cpufreq/scaling_governor"), "powersave");
+    assert_eq!(fx.read("cpu/intel_pstate/no_turbo"), "1");
+    assert_eq!(fx.read("cpu/intel_pstate/min_perf_pct"), "8");
+    assert_eq!(fx.read("cpu/intel_pstate/max_perf_pct"), "16");
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+        "8000000"
+    );
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_time_window_us"),
+        "1000000"
+    );
+    for i in 1..=4 {
+        assert_eq!(fx.read(&format!("hwmon/hwmon4/fan{i}_boost")), "255");
+    }
+
+    // Disabling Thermal Guard restores P-state max/min & RAPL window cleanly
+    let off = eng.handle_request(Request::SetTempCap { max_temp_c: None });
+    assert!(off.ok);
+    assert_eq!(fx.read("cpu/intel_pstate/max_perf_pct"), "100");
+    assert_eq!(fx.read("cpu/intel_pstate/min_perf_pct"), "50");
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_time_window_us"),
+        "28000000"
+    );
 }
