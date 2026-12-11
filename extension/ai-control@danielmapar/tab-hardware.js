@@ -274,7 +274,21 @@ const HwDragBar = GObject.registerClass({
 // Tab 2 Controller
 // ---------------------------------------------------------------------------------------------
 
-export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
+const MIN_DAEMON_VERSION = '1.1.0';
+
+function versionLt(cur, min) {
+    if (!cur || typeof cur !== 'string')
+        return true;
+    const a = cur.split('.').map(n => parseInt(n, 10) || 0);
+    const b = min.split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+        if ((a[i] || 0) !== (b[i] || 0))
+            return (a[i] || 0) < (b[i] || 0);
+    }
+    return false;
+}
+
+export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, scheduleFit = null}) {
     let destroyed = false;
     let subTab = 'fans';
     let lastSnap = null;
@@ -309,14 +323,53 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
     thermalsStrip.add_child(gpuPill.pill);
     actor.add_child(thermalsStrip);
 
-    // 2. Notice strip (conflicts / read-only daemon / command errors)
+    // 2. Notice strip (conflicts / read-only daemon / outdated daemon with 1-click pkexec password popup)
     const noticeBox = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-notice', visible: false});
     const noticeTitle = new St.Label({style_class: 'ac-hw-notice-title'});
     const noticeText = new St.Label({style_class: 'ac-hw-notice-text'});
     noticeText.clutter_text.line_wrap = true;
+    const noticeActionBtn = new St.Button({
+        label: 'Upgrade Daemon (Password)',
+        style_class: 'ac-hw-btn ac-hw-btn-fire',
+        visible: false,
+        can_focus: true,
+        x_expand: true,
+    });
     noticeBox.add_child(noticeTitle);
     noticeBox.add_child(noticeText);
+    noticeBox.add_child(noticeActionBtn);
     actor.add_child(noticeBox);
+
+    let daemonUpgrading = false;
+    const triggerDaemonUpgrade = async (afterArgs = null) => {
+        if (!installDaemon || daemonUpgrading)
+            return;
+        daemonUpgrading = true;
+        noticeActionBtn.reactive = false;
+        noticeActionBtn.label = 'Waiting for password…';
+        showFeedback('Enter password in popup to upgrade hardware daemon…');
+        try {
+            await installDaemon();
+            if (destroyed)
+                return;
+            showFeedback('Daemon upgraded to v1.1.0 · applying settings…');
+            if (afterArgs)
+                await runHwCmd(afterArgs);
+        } catch (err) {
+            if (!destroyed) {
+                noticeBox.visible = true;
+                noticeTitle.text = 'Daemon upgrade failed';
+                noticeText.text = `${err?.message || err}`.slice(0, 180);
+            }
+        } finally {
+            daemonUpgrading = false;
+            if (!destroyed) {
+                noticeActionBtn.reactive = true;
+                noticeActionBtn.label = 'Upgrade Daemon (Password)';
+            }
+        }
+    };
+    noticeActionBtn.connect('clicked', () => triggerDaemonUpgrade(null));
 
     const runHwCmd = args => Promise.resolve(rawRunHwCmd(args)).then(res => {
         if (destroyed)
@@ -427,12 +480,28 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         });
         btn.connect('clicked', () => {
             pendingTempCap = preset.val;
-            pendingTempCapUntilMs = Date.now() + 1500;
+            pendingTempCapUntilMs = Date.now() + 2500;
             for (const [k, b] of guardBtns)
                 b.checked = k === key;
             guardBadge.text = preset.val === null ? 'Off' : `≤ ${preset.val}°C Armed`;
+            const needsUpgrade = Boolean(
+                installDaemon
+                && preset.val !== null
+                && preset.val < 55
+                && versionLt(lastSnap?.version, MIN_DAEMON_VERSION)
+            );
+            if (needsUpgrade) {
+                triggerDaemonUpgrade(['temp-cap', key]);
+                return;
+            }
             showFeedback(preset.val === null ? 'Thermal Guard disabled' : `Applying <= ${preset.val}°C Thermal Guard…`);
-            runHwCmd(['temp-cap', key]);
+            runHwCmd(['temp-cap', key]).then(res => {
+                if (destroyed || !installDaemon || preset.val === null || preset.val >= 55)
+                    return;
+                const applied = res?.power?.max_temp_c;
+                if (Number.isFinite(applied) && applied > preset.val)
+                    triggerDaemonUpgrade(['temp-cap', key]);
+            });
         });
         guardRow.add_child(btn);
         guardBtns.set(key, btn);
@@ -1053,20 +1122,33 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, scheduleFit = null}) {
         gpuPill.vLbl.text = fmtTemp(snap.gpu_temp_c);
         gpuPill.sLbl.text = fmtWatts(snap.power?.gpu_watts_live);
 
-        // Notice banner (conflicts / read-only)
+        // Notice banner (conflicts / read-only / outdated daemon with 1-click pkexec popup)
         const pwr = snap.power ?? {};
         const fans = Array.isArray(snap.fans) ? snap.fans : [];
         const conflicts = Array.isArray(snap.conflicts) ? snap.conflicts : [];
+        const daemonOutdated = !readOnly && versionLt(snap.version, MIN_DAEMON_VERSION);
         if (conflicts.length > 0) {
             noticeBox.visible = true;
             noticeTitle.text = 'AWCC daemon conflict detected';
             noticeText.text = conflicts[0];
+            noticeActionBtn.visible = false;
         } else if (readOnly) {
             noticeBox.visible = true;
-            noticeTitle.text = 'Read-only preview (ai-controld stopped)';
-            noticeText.text = 'Run `sudo ./install.sh --daemon` once to enable passwordless hardware, lights & speed control.';
+            noticeTitle.text = 'Hardware daemon stopped (read-only)';
+            noticeText.text = 'Click below to start ai-controld with a password prompt.';
+            noticeActionBtn.visible = Boolean(installDaemon);
+            if (!daemonUpgrading)
+                noticeActionBtn.label = 'Start Daemon (Password)';
+        } else if (daemonOutdated) {
+            noticeBox.visible = true;
+            noticeTitle.text = `Daemon update ready (v${snap.version || '1.0.0'} → v${MIN_DAEMON_VERSION})`;
+            noticeText.text = 'Unlocks 45°C Max Temp Guard & full x17 R2 fan overdrive (zero reboot).';
+            noticeActionBtn.visible = Boolean(installDaemon);
+            if (!daemonUpgrading)
+                noticeActionBtn.label = 'Upgrade Daemon (Password)';
         } else {
             noticeBox.visible = false;
+            noticeActionBtn.visible = false;
         }
 
         // Thermal Guard card sync

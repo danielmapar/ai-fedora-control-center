@@ -42,7 +42,7 @@ def default_state():
         "timestamp_ms": int(time.time() * 1000),
         "daemon_connected": True,
         "read_only": False,
-        "version": "1.0.0",
+        "version": "1.1.0",
         "model": "Alienware x17 R2",
         "fan_control_available": True,
         "cpu_temp_c": 62.0,

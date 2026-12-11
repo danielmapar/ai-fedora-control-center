@@ -112,6 +112,7 @@ install_user() {
     install -m 0644 "$ext_src/ui.js" "$ext_dir/ui.js"
     install -m 0644 "$ext_src/ui.js" "$ext_dir/ui-${tag}.js"
     printf 'ui-%s.js\n' "$tag" > "$ext_dir/ui-current"
+    printf '%s\n' "$ROOT" > "$ext_dir/repo-root"
     install -m 0644 "$ext_src/stylesheet.css" "$ext_dir/stylesheet.css"
 
     for svg in "$ext_src"/icons/*.svg; do
@@ -156,6 +157,7 @@ install_user() {
 }
 
 install_daemon() {
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
     if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
         echo "Daemon install requires root: run 'sudo $0 --daemon'" >&2
         exit 1

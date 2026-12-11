@@ -282,6 +282,7 @@ export async function createIndicator(ext, buildTag = '0') {
                     ext: this._ext,
                     uid: UID,
                     runHwCmd: args => this.runHwCmd(args),
+                    installDaemon: () => this.installDaemonViaPkexec(),
                     loadIcon: (spec, cls) => loadIcon(this._ext, spec, cls),
                     scheduleFit,
                 });
@@ -588,6 +589,72 @@ export async function createIndicator(ext, buildTag = '0') {
                 } catch (e) {
                     if (timeoutId)
                         GLib.source_remove(timeoutId);
+                    reject(e);
+                }
+            });
+        }
+
+        installDaemonViaPkexec() {
+            return new Promise((resolve, reject) => {
+                if (this._destroyed) {
+                    reject(new Error('Indicator destroyed'));
+                    return;
+                }
+                if (this._pkexecInFlight) {
+                    reject(new Error('Password prompt already open'));
+                    return;
+                }
+                let repoRoot = GLib.build_filenamev([HOME, 'Desktop', 'Workspace', 'ai-fedora-control-center']);
+                try {
+                    const rrPath = GLib.build_filenamev([this._ext?.path || '', 'repo-root']);
+                    if (GLib.file_test(rrPath, GLib.FileTest.IS_REGULAR)) {
+                        const [ok, bytes] = GLib.file_get_contents(rrPath);
+                        if (ok && bytes) {
+                            const txt = new TextDecoder('utf-8').decode(bytes).trim();
+                            if (txt)
+                                repoRoot = txt;
+                        }
+                    }
+                } catch {}
+                const installSh = GLib.build_filenamev([repoRoot, 'install.sh']);
+                if (!GLib.file_test(installSh, GLib.FileTest.IS_REGULAR)) {
+                    reject(new Error(`install.sh not found at ${installSh}`));
+                    return;
+                }
+                const pkexecBin = GLib.find_program_in_path('pkexec') || '/usr/bin/pkexec';
+                this._pkexecInFlight = true;
+                try {
+                    const proc = Gio.Subprocess.new(
+                        [pkexecBin, '/bin/bash', installSh, '--daemon'],
+                        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+                    );
+                    proc.communicate_utf8_async(null, null, (p, res) => {
+                        this._pkexecInFlight = false;
+                        try {
+                            const [, stdout, stderr] = p.communicate_utf8_finish(res);
+                            if (p.get_successful()) {
+                                if (!this._destroyed) {
+                                    if (this.menu.isOpen) {
+                                        this._stopHwStream();
+                                        this._startHwStream();
+                                    } else {
+                                        this.openMenu();
+                                    }
+                                }
+                                resolve({ok: true, output: (stdout || '').trim()});
+                            } else {
+                                const code = p.get_exit_status();
+                                const msg = code === 126 || code === 127
+                                    ? 'Authentication cancelled'
+                                    : clip(((stderr || stdout || `exit ${code}`).trim()), 160);
+                                reject(new Error(msg));
+                            }
+                        } catch (e) {
+                            reject(e);
+                        }
+                    });
+                } catch (e) {
+                    this._pkexecInFlight = false;
                     reject(e);
                 }
             });
