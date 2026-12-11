@@ -550,7 +550,7 @@ impl ControlEngine {
     }
 
     fn cmd_set_temp_cap(st: &mut Inner, max_temp_c: Option<u8>) -> Result<(), String> {
-        let clamped = max_temp_c.map(|c| c.clamp(40, 95));
+        let clamped = max_temp_c.map(|c| c.clamp(35, 95));
         st.cfg.data.power.max_temp_c = clamped;
         if let Some(c) = clamped {
             // Release any leftover UncapMaxWatts pins that would fight a cool thermal ceiling.
@@ -726,7 +726,7 @@ impl ControlEngine {
                 {
                     return Self::cmd_set_temp_cap(st, None);
                 }
-                let v = parse_u32(&value, field)?.clamp(40, 95) as u8;
+                let v = parse_u32(&value, field)?.clamp(35, 95) as u8;
                 return Self::cmd_set_temp_cap(st, Some(v));
             }
             other => return Err(format!("unknown power field '{other}'")),
@@ -883,6 +883,7 @@ impl ControlEngine {
         };
 
         let cap = cap_u8 as f32;
+        let ice_cool = cap_u8 <= 42;
         let ultra_cool = cap_u8 <= 60;
         let (cpu_temp_c, _) = st.hw.cpu_temp_and_crit();
         let gpu_snap = st.hw.read_gpu();
@@ -957,8 +958,10 @@ impl ControlEngine {
 
             match next_tier {
                 4 => {
-                    // Ultra-freeze ceiling: ~800 MHz (16% P-state) + 8W/10W (or 14W/18W) + 1s RAPL window
-                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                    // Ultra-freeze ceiling: minimum P-state + 6W–14W + 1s RAPL window
+                    let (pl1_cap, pl2_cap, perf_cap) = if ice_cool {
+                        (6, 8, 12)
+                    } else if ultra_cool {
                         (8, 10, 16)
                     } else {
                         (14, 18, 28)
@@ -981,7 +984,9 @@ impl ControlEngine {
                     st.guard_baseline_pl_applied = true;
                 }
                 3 => {
-                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                    let (pl1_cap, pl2_cap, perf_cap) = if ice_cool {
+                        (8, 10, 16)
+                    } else if ultra_cool {
                         (12, 15, 24)
                     } else {
                         (18, 22, 42)
@@ -1004,7 +1009,9 @@ impl ControlEngine {
                     st.guard_baseline_pl_applied = true;
                 }
                 2 => {
-                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                    let (pl1_cap, pl2_cap, perf_cap) = if ice_cool {
+                        (12, 15, 24)
+                    } else if ultra_cool {
                         (18, 22, 34)
                     } else {
                         (28, 35, 58)
@@ -1031,7 +1038,9 @@ impl ControlEngine {
                     st.guard_baseline_pl_applied = true;
                 }
                 1 => {
-                    let (pl1_cap, pl2_cap, perf_cap) = if ultra_cool {
+                    let (pl1_cap, pl2_cap, perf_cap) = if ice_cool {
+                        (16, 20, 34)
+                    } else if ultra_cool {
                         (24, 30, 44)
                     } else {
                         (38, 50, 78)
@@ -1059,26 +1068,34 @@ impl ControlEngine {
                     if epp_choices.iter().any(|e| e == "balance_power") {
                         let _ = st.hw.set_epp("balance_power");
                     }
+                    if ice_cool {
+                        st.guard_fan_floor = 255;
+                    }
                     st.guard_baseline_pl_applied = true;
                 }
                 _ => {
                     if ultra_cool {
                         // Steady cool posture for <= 60°C caps (prevents turbo heat spikes even from idle)
+                        let (steady_pl1, steady_pl2, steady_perf) = if ice_cool {
+                            (20, 25, 42)
+                        } else {
+                            (30, 40, 55)
+                        };
                         if has_powersave && (force || st.hw.get_governor().as_deref() != Some("powersave")) {
                             let _ = st.hw.set_governor("powersave");
                         }
                         if force || st.hw.get_min_perf_pct() != Some(8) {
                             let _ = st.hw.set_min_perf_pct(8);
                         }
-                        if force || st.hw.get_max_perf_pct().is_none_or(|p| p > 55) {
-                            let _ = st.hw.set_max_perf_pct(55);
+                        if force || st.hw.get_max_perf_pct().is_none_or(|p| p > steady_perf) {
+                            let _ = st.hw.set_max_perf_pct(steady_perf);
                         }
                         if force || st.hw.get_turbo_enabled() != Some(false) {
                             let _ = st.hw.set_turbo_enabled(false);
                         }
                         let _ = st.hw.set_cpu_pl1_window_us(2_000_000);
-                        let cap_pl1 = user_pl1.min(30);
-                        let cap_pl2 = user_pl2.min(40);
+                        let cap_pl1 = user_pl1.min(steady_pl1);
+                        let cap_pl2 = user_pl2.min(steady_pl2);
                         let (msr1, msr2) = st.hw.get_cpu_pl_msr();
                         let (mmio1, mmio2) = st.hw.get_cpu_pl_mmio();
                         if force || msr1.is_some_and(|w| w > cap_pl1) || mmio1.is_some_and(|w| w > cap_pl1) {
@@ -1165,25 +1182,33 @@ impl ControlEngine {
 
         // 4. Human-readable telemetry status note
         st.thermal_guard_note = Some(if st.cpu_guard_tier >= 4 {
-            if ultra_cool {
+            if ice_cool {
+                format!("Ice clamp <= {cap_u8}°C (6W · 12% P-State · Turbo OFF · Max Fans)")
+            } else if ultra_cool {
                 format!("Ultra-cool <= {cap_u8}°C (8W · 16% P-State · Turbo OFF · Max Fans)")
             } else {
                 format!("Ultra-clamp <= {cap_u8}°C (14W · 28% P-State · Turbo OFF · Max Fans)")
             }
         } else if st.cpu_guard_tier == 3 {
-            if ultra_cool {
+            if ice_cool {
+                format!("Hard clamp <= {cap_u8}°C (8W · 16% P-State · Turbo OFF · Max Fans)")
+            } else if ultra_cool {
                 format!("Hard clamp <= {cap_u8}°C (12W · 24% P-State · Turbo OFF · Max Fans)")
             } else {
                 format!("Hard clamp <= {cap_u8}°C (18W · 42% P-State · Turbo OFF · Max Fans)")
             }
         } else if st.cpu_guard_tier == 2 {
-            if ultra_cool {
+            if ice_cool {
+                format!("Holding <= {cap_u8}°C (12W · 24% P-State · Turbo OFF)")
+            } else if ultra_cool {
                 format!("Holding <= {cap_u8}°C (18W · 34% P-State · Turbo OFF)")
             } else {
                 format!("Holding <= {cap_u8}°C (28W · 58% P-State · Turbo OFF)")
             }
         } else if st.cpu_guard_tier == 1 {
-            if ultra_cool {
+            if ice_cool {
+                format!("Cooling <= {cap_u8}°C (16W · 34% P-State · Max Fans)")
+            } else if ultra_cool {
                 format!("Cooling <= {cap_u8}°C (24W · 44% P-State · Fans ramped)")
             } else {
                 format!("Cooling <= {cap_u8}°C (38W · Fans ramped)")
@@ -1195,6 +1220,8 @@ impl ControlEngine {
                 "Pre-cooling <= {cap_u8}°C (fan floor {}%)",
                 raw_to_pct(st.guard_fan_floor)
             )
+        } else if ice_cool {
+            format!("Armed <= {cap_u8}°C (ice · 42% P-State · Turbo OFF)")
         } else if ultra_cool {
             format!("Armed <= {cap_u8}°C (cool · 55% P-State · Turbo OFF)")
         } else {

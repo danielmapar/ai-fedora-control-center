@@ -687,3 +687,38 @@ fn thermal_guard_45c_ultra_cool_clamps_pstate_governor_and_watts() {
         "28000000"
     );
 }
+
+#[test]
+fn thermal_guard_35c_ice_mode_clamps_to_minimum_watts() {
+    let fx = TempFixture::new("thermal_guard_35c");
+    fx.write_rel("hwmon/hwmon10/temp1_input", "42000");
+
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+    let s35 = eng.handle_request(Request::SetTempCap {
+        max_temp_c: Some(35),
+    });
+    assert!(s35.ok, "unexpected error: {:?}", s35.error);
+    assert_eq!(s35.power.max_temp_c, Some(35));
+    assert!(s35.power.thermal_guard_active);
+    assert_eq!(fx.read("cpu/intel_pstate/max_perf_pct"), "12");
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+        "6000000"
+    );
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_1_power_limit_uw"),
+        "8000000"
+    );
+
+    fx.write_rel("hwmon/hwmon10/temp1_input", "40000");
+    let s40 = eng.handle_request(Request::SetTempCap {
+        max_temp_c: Some(40),
+    });
+    assert!(s40.ok);
+    assert_eq!(s40.power.max_temp_c, Some(40));
+    assert_eq!(fx.read("cpu/intel_pstate/max_perf_pct"), "16");
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+        "8000000"
+    );
+}

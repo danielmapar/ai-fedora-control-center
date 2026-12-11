@@ -557,7 +557,7 @@ impl Hardware {
     }
 
     pub fn set_cpu_pl_watts(&self, idx: u8, watts: u32) -> Result<(), String> {
-        let clamped = watts.clamp(6, self.cpu_pl_max_w);
+        let clamped = watts.clamp(5, self.cpu_pl_max_w);
         let uw = (clamped as u64) * 1_000_000;
         let uw_str = uw.to_string();
         let mut wrote_any = false;
@@ -702,7 +702,7 @@ impl Hardware {
         if !p.exists() {
             return Err("intel_pstate/max_perf_pct not available".into());
         }
-        write_sysfs(&p, &pct.clamp(10, 100).to_string(), self.dry_run)
+        write_sysfs(&p, &pct.clamp(8, 100).to_string(), self.dry_run)
     }
 
     pub fn get_min_perf_pct(&self) -> Option<u8> {

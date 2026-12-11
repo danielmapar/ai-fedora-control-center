@@ -42,7 +42,7 @@ def default_state():
         "timestamp_ms": int(time.time() * 1000),
         "daemon_connected": True,
         "read_only": False,
-        "version": "1.1.0",
+        "version": "1.2.0",
         "model": "Alienware x17 R2",
         "fan_control_available": True,
         "cpu_temp_c": 62.0,
@@ -326,7 +326,7 @@ def main():
             st["power"]["thermal_guard_note"] = None
             st["last_action_note"] = "Thermal Guard disabled"
         else:
-            cap = max(40, min(95, int(raw_v.rstrip("c°"))))
+            cap = max(35, min(95, int(raw_v.rstrip("c°"))))
             st["power"]["max_temp_c"] = cap
             st["config"]["power"]["max_temp_c"] = cap
             st["power"]["thermal_guard_active"] = st.get("cpu_temp_c", 0) >= cap - 6

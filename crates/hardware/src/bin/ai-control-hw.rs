@@ -77,7 +77,7 @@ enum Command {
     },
     /// Set platform thermal profile (or "auto").
     Profile { name: String },
-    /// Enforce a hard maximum temperature ceiling in °C (40..95, or "off") via P-State + RAPL + Turbo + Max Fans.
+    /// Enforce a hard maximum temperature ceiling in °C (35..95, or "off") via P-State + RAPL + Turbo + Max Fans.
     TempCap { value: String },
     /// Set a power/thermal knob (`cpu_pl1_w`, `cpu_pl2_w`, `gpu_limit_w`, `cpu_governor`, `cpu_epp`, `turbo_enabled`, `hwp_dynamic_boost`, `tcc_offset_c`, `max_temp_c`).
     Power { field: String, value: String },
@@ -654,9 +654,9 @@ fn main() {
             let cap = if matches!(low.as_str(), "off" | "none" | "auto" | "disable" | "0") {
                 None
             } else if let Ok(c) = low.trim_end_matches('c').trim_end_matches('°').parse::<u8>() {
-                Some(c.clamp(40, 95))
+                Some(c.clamp(35, 95))
             } else {
-                eprintln!("invalid temp-cap '{value}' (expected 40..95 or 'off')");
+                eprintln!("invalid temp-cap '{value}' (expected 35..95 or 'off')");
                 std::process::exit(2);
             };
             run_mutation(&cli, Request::SetTempCap { max_temp_c: cap });

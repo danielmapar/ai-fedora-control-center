@@ -24,12 +24,18 @@ const FAN_MODES = [
     {key: 'max', label: 'MAX', cls: 'ac-hw-mode-max'},
 ];
 
-const TEMP_GUARD_PRESETS = [
-    {val: 45, label: '45°C'},
-    {val: 55, label: '55°C'},
-    {val: 65, label: '65°C'},
-    {val: 70, label: '70°C'},
-    {val: null, label: 'Off'},
+const TEMP_GUARD_ROWS = [
+    [
+        {val: 35, label: '35°C'},
+        {val: 40, label: '40°C'},
+        {val: 45, label: '45°C'},
+        {val: 55, label: '55°C'},
+    ],
+    [
+        {val: 65, label: '65°C'},
+        {val: 70, label: '70°C'},
+        {val: null, label: 'Off'},
+    ],
 ];
 
 const SUB_TABS = [
@@ -274,7 +280,7 @@ const HwDragBar = GObject.registerClass({
 // Tab 2 Controller
 // ---------------------------------------------------------------------------------------------
 
-const MIN_DAEMON_VERSION = '1.1.0';
+const MIN_DAEMON_VERSION = '1.2.0';
 
 function versionLt(cur, min) {
     if (!cur || typeof cur !== 'string')
@@ -352,7 +358,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
             await installDaemon();
             if (destroyed)
                 return;
-            showFeedback('Daemon upgraded to v1.1.0 · applying settings…');
+            showFeedback(`Daemon upgraded to v${MIN_DAEMON_VERSION} · applying settings…`);
             if (afterArgs)
                 await runHwCmd(afterArgs);
         } catch (err) {
@@ -464,49 +470,51 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
     guardHead.add_child(guardBadge);
     guardCard.add_child(guardHead);
 
-    const guardRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
     const guardBtns = new Map();
     let pendingTempCap = undefined;
     let pendingTempCapUntilMs = 0;
-    for (const preset of TEMP_GUARD_PRESETS) {
-        const key = preset.val === null ? 'off' : String(preset.val);
-        const btn = new St.Button({
-            label: preset.label,
-            style_class: `ac-hw-chip ${preset.val === null ? 'ac-hw-chip-muted' : 'ac-hw-chip-cyan'}`,
-            toggle_mode: true,
-            x_expand: true,
-            can_focus: true,
-            accessible_name: `Max Temp Guard ${preset.label}`,
-        });
-        btn.connect('clicked', () => {
-            pendingTempCap = preset.val;
-            pendingTempCapUntilMs = Date.now() + 2500;
-            for (const [k, b] of guardBtns)
-                b.checked = k === key;
-            guardBadge.text = preset.val === null ? 'Off' : `≤ ${preset.val}°C Armed`;
-            const needsUpgrade = Boolean(
-                installDaemon
-                && preset.val !== null
-                && preset.val < 55
-                && versionLt(lastSnap?.version, MIN_DAEMON_VERSION)
-            );
-            if (needsUpgrade) {
-                triggerDaemonUpgrade(['temp-cap', key]);
-                return;
-            }
-            showFeedback(preset.val === null ? 'Thermal Guard disabled' : `Applying <= ${preset.val}°C Thermal Guard…`);
-            runHwCmd(['temp-cap', key]).then(res => {
-                if (destroyed || !installDaemon || preset.val === null || preset.val >= 55)
-                    return;
-                const applied = res?.power?.max_temp_c;
-                if (Number.isFinite(applied) && applied > preset.val)
-                    triggerDaemonUpgrade(['temp-cap', key]);
+    for (const rowPresets of TEMP_GUARD_ROWS) {
+        const guardRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
+        for (const preset of rowPresets) {
+            const key = preset.val === null ? 'off' : String(preset.val);
+            const btn = new St.Button({
+                label: preset.label,
+                style_class: `ac-hw-chip ${preset.val === null ? 'ac-hw-chip-muted' : 'ac-hw-chip-cyan'}`,
+                toggle_mode: true,
+                x_expand: true,
+                can_focus: true,
+                accessible_name: `Max Temp Guard ${preset.label}`,
             });
-        });
-        guardRow.add_child(btn);
-        guardBtns.set(key, btn);
+            btn.connect('clicked', () => {
+                pendingTempCap = preset.val;
+                pendingTempCapUntilMs = Date.now() + 2500;
+                for (const [k, b] of guardBtns)
+                    b.checked = k === key;
+                guardBadge.text = preset.val === null ? 'Off' : `≤ ${preset.val}°C Armed`;
+                const needsUpgrade = Boolean(
+                    installDaemon
+                    && preset.val !== null
+                    && preset.val < 45
+                    && versionLt(lastSnap?.version, MIN_DAEMON_VERSION)
+                );
+                if (needsUpgrade) {
+                    triggerDaemonUpgrade(['temp-cap', key]);
+                    return;
+                }
+                showFeedback(preset.val === null ? 'Thermal Guard disabled' : `Applying <= ${preset.val}°C Thermal Guard…`);
+                runHwCmd(['temp-cap', key]).then(res => {
+                    if (destroyed || !installDaemon || preset.val === null)
+                        return;
+                    const applied = res?.power?.max_temp_c;
+                    if (Number.isFinite(applied) && applied > preset.val)
+                        triggerDaemonUpgrade(['temp-cap', key]);
+                });
+            });
+            guardRow.add_child(btn);
+            guardBtns.set(key, btn);
+        }
+        guardCard.add_child(guardRow);
     }
-    guardCard.add_child(guardRow);
     const guardNoteLbl = new St.Label({
         text: 'Locks CPU/GPU <= ceiling using P-State, RAPL, Turbo cut & Max Fans',
         style_class: 'ac-hw-card-sub',
@@ -1142,7 +1150,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
         } else if (daemonOutdated) {
             noticeBox.visible = true;
             noticeTitle.text = `Daemon update ready (v${snap.version || '1.0.0'} → v${MIN_DAEMON_VERSION})`;
-            noticeText.text = 'Unlocks 45°C Max Temp Guard & full x17 R2 fan overdrive (zero reboot).';
+            noticeText.text = 'Unlocks 35°C / 40°C Ice Guard & full x17 R2 fan overdrive (zero reboot).';
             noticeActionBtn.visible = Boolean(installDaemon);
             if (!daemonUpgrading)
                 noticeActionBtn.label = 'Upgrade Daemon (Password)';
@@ -1178,7 +1186,7 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
             guardCard.remove_style_class_name('ac-hw-guard-clamping');
             guardBadge.text = 'Off';
             guardBadge.style_class = 'ac-hw-guard-badge';
-            guardNoteLbl.text = 'Select 45°C–70°C to enforce a hard ceiling via P-State, RAPL & Max Fans';
+            guardNoteLbl.text = 'Select 35°C–70°C to enforce a hard ceiling via P-State, RAPL & Max Fans';
         }
 
         // Fans sub-tab
