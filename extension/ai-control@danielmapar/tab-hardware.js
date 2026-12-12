@@ -1,11 +1,13 @@
-// AI Control Center — Tab 2: Hardware Control (Fans, Uncapped Power & Thermals, AlienFX RGB).
+// AI Control Center — Tab 2: Hardware Control (Cooling, Performance, AlienFX Lighting).
 //
 // Exported contract for ui.js:
-//   export function createHardwareTab({ ext, runHwCmd, loadIcon, scheduleFit })
-//     -> { actor, updateSnapshot(snap, streamActive, lastErr), getBadgeLevel(snap), selectSubTab(key), destroy() }
+//   export function createHardwareTab({ ext, runHwCmd, installDaemon, loadIcon, scheduleFit })
+//     -> { actor, updateSnapshot(snap, streamActive, lastErr), applySnapshot(snap, meta),
+//          getBadgeLevel(snap), badgeLevel(snap), selectSubTab(key), destroy() }
 //
-// Zero-flicker in-place updates: fan cards & control rows are built once per hardware signature
-// and mutated in place on 500 ms telemetry ticks so dragging, hover, and focus never stutter.
+// Zero-flicker in-place updates: all cards, sliders, and board sensor chips are mutated in place
+// with zero destroy_all_children() churn on 1 Hz telemetry ticks.
+// Boot-safe Max Temp Guard: 60°C–80°C realistic presets with >=30W PL1 / >=45% P-State floors.
 
 import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
@@ -13,9 +15,13 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 
+import {makeDrawer} from './widgets.js';
+
 const UID = GLib.uuid_string_random().replaceAll('-', '').slice(0, 12);
 const ALIGN = Clutter.ActorAlign;
 const VERT = Clutter.Orientation.VERTICAL;
+
+const MIN_DAEMON_VERSION = '1.3.0';
 
 const FAN_MODES = [
     {key: 'auto', label: 'Auto', cls: 'ac-hw-mode-auto'},
@@ -26,53 +32,52 @@ const FAN_MODES = [
 
 const TEMP_GUARD_ROWS = [
     [
-        {val: 35, label: '35°C'},
-        {val: 40, label: '40°C'},
-        {val: 45, label: '45°C'},
-        {val: 55, label: '55°C'},
-    ],
-    [
+        {val: 60, label: '60°C'},
         {val: 65, label: '65°C'},
         {val: 70, label: '70°C'},
+    ],
+    [
+        {val: 75, label: '75°C'},
+        {val: 80, label: '80°C'},
         {val: null, label: 'Off'},
     ],
 ];
 
 const SUB_TABS = [
-    {key: 'fans', label: 'Fans', cls: ''},
-    {key: 'power', label: 'Power', cls: 'ac-hw-sub-power'},
-    {key: 'lights', label: 'Lights', cls: 'ac-hw-sub-lights'},
+    {key: 'fans', label: 'Cooling', cls: ''},
+    {key: 'power', label: 'Performance', cls: 'ac-hw-sub-power'},
+    {key: 'lights', label: 'Lighting', cls: 'ac-hw-sub-lights'},
 ];
 
 const PROFILE_LABELS = {
-    'low-power': 'Low',
+    'low-power': 'Low Power',
     'quiet': 'Quiet',
     'balanced': 'Balanced',
-    'balanced-performance': 'Bal+',
-    'performance': 'Perf',
-    'custom': 'Custom',
+    'balanced-performance': 'Balanced+',
+    'performance': 'Performance',
 };
 
 const EPP_LABELS = {
-    'performance': 'Perf',
-    'balance_performance': 'Bal+',
+    'performance': 'Max Speed',
+    'balance_performance': 'Balanced+',
     'default': 'Default',
-    'balance_power': 'Bal-',
-    'power': 'Power',
+    'balance_power': 'Balanced-',
+    'power': 'Battery',
 };
 
+// Synchronized 1:1 with crates/hardware/src/protocol.rs::normalize_color
 const LIGHT_PRESETS = [
     [
         {name: 'Cyan', hex: '00d4ff'},
-        {name: 'Mint', hex: '00ff88'},
+        {name: 'Cobalt', hex: '3b7cf5'},
         {name: 'Violet', hex: '8e5cf6'},
         {name: 'Crimson', hex: 'ff2a44'},
     ],
     [
-        {name: 'Amber', hex: 'ff9900'},
-        {name: 'Emerald', hex: '22dd77'},
-        {name: 'Blue', hex: '3b7cf5'},
-        {name: 'White', hex: 'ffffff'},
+        {name: 'Emerald', hex: '28e070'},
+        {name: 'Amber', hex: 'ff9d2e'},
+        {name: 'Ember', hex: 'ff3300'},
+        {name: 'White', hex: 'f0f6ff'},
     ],
 ];
 
@@ -95,6 +100,18 @@ function fmtWatts(v) {
     return Number.isFinite(v) ? `${v >= 100 ? Math.round(v) : v.toFixed(0)}W` : '';
 }
 
+function versionLt(cur, min) {
+    if (!cur)
+        return true;
+    const a = String(cur).split('.').map(x => parseInt(x, 10) || 0);
+    const b = String(min).split('.').map(x => parseInt(x, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+        if ((a[i] || 0) !== (b[i] || 0))
+            return (a[i] || 0) < (b[i] || 0);
+    }
+    return false;
+}
+
 function roundedRect(cr, x, y, w, h, r) {
     if (w <= 0 || h <= 0)
         return;
@@ -108,7 +125,8 @@ function roundedRect(cr, x, y, w, h, r) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Interactive Cairo DragBar (click, drag, scroll wheel, optional live actual-RPM needle overlay)
+// Interactive Cairo DragBar (click + drag; scroll-wheel intentionally omitted so popover scrolling
+// never accidentally modifies fan speed or brightness)
 // ---------------------------------------------------------------------------------------------
 
 const HwDragBar = GObject.registerClass({
@@ -154,29 +172,15 @@ const HwDragBar = GObject.registerClass({
                 this._updateFromEvent(ev, true);
                 return Clutter.EVENT_STOP;
             });
-            this.connect('leave-event', () => {
+            this.connect('leave-event', (_a, ev) => {
                 if (this._dragging) {
-                    this._dragging = false;
-                    this._onCommit?.(this._fraction);
+                    const state = ev?.get_state?.() ?? 0;
+                    if ((state & Clutter.ModifierType.BUTTON1_MASK) === 0) {
+                        this._dragging = false;
+                        this._onCommit?.(this._fraction);
+                    }
                 }
                 return Clutter.EVENT_PROPAGATE;
-            });
-            this.connect('scroll-event', (_a, ev) => {
-                if (this._disabled)
-                    return Clutter.EVENT_PROPAGATE;
-                const dir = ev.get_scroll_direction();
-                let delta = 0;
-                if (dir === Clutter.ScrollDirection.UP || dir === Clutter.ScrollDirection.RIGHT)
-                    delta = 0.05;
-                else if (dir === Clutter.ScrollDirection.DOWN || dir === Clutter.ScrollDirection.LEFT)
-                    delta = -0.05;
-                else
-                    return Clutter.EVENT_PROPAGATE;
-                this._fraction = clamp(this._fraction + delta, 0, 1);
-                this.queue_repaint();
-                this._onPreview?.(this._fraction);
-                this._onCommit?.(this._fraction);
-                return Clutter.EVENT_STOP;
             });
         }
     }
@@ -221,199 +225,147 @@ const HwDragBar = GObject.registerClass({
 
     _draw() {
         const cr = this.get_context();
-        const [w, h] = this.get_surface_size();
-        if (w <= 0 || h <= 0) {
-            cr.$dispose();
-            return;
-        }
-        const pad = this._interactive ? 4 : 0;
-        const trackH = Math.max(4, h - pad * 2);
-        const y = (h - trackH) / 2;
-        const r = trackH / 2;
+        try {
+            const [w, h] = this.get_surface_size();
+            if (w <= 0 || h <= 0)
+                return;
+            const pad = this._interactive ? 4 : 0;
+            const trackH = Math.max(4, h - pad * 2);
+            const y = (h - trackH) / 2;
+            const r = trackH / 2;
 
-        roundedRect(cr, 0, y, w, trackH, r);
-        cr.setSourceRGBA(1, 1, 1, 0.11);
-        cr.fill();
+            roundedRect(cr, 0, y, w, trackH, r);
+            cr.setSourceRGBA(1, 1, 1, 0.11);
+            cr.fill();
 
-        const fillW = Math.max(this._fraction > 0.005 ? trackH : 0, w * this._fraction);
-        if (fillW > 0) {
-            roundedRect(cr, 0, y, fillW, trackH, r);
-            const grad = new Cairo.LinearGradient(0, 0, w, 0);
-            if (this._palette === 'fire') {
-                grad.addColorStopRGBA(0, 0.95, 0.62, 0.24, 0.95);
-                grad.addColorStopRGBA(1, 0.91, 0.31, 0.26, 0.95);
-            } else if (this._palette === 'rgb') {
-                grad.addColorStopRGBA(0, 0.56, 0.36, 0.96, 0.95);
-                grad.addColorStopRGBA(1, 0.85, 0.27, 0.94, 0.95);
-            } else if (this._palette === 'muted') {
-                grad.addColorStopRGBA(0, 0.62, 0.78, 0.92, 0.65);
-                grad.addColorStopRGBA(1, 0.35, 0.62, 0.92, 0.78);
-            } else {
-                grad.addColorStopRGBA(0, 0.10, 0.72, 0.84, 0.95);
-                grad.addColorStopRGBA(1, 0.23, 0.49, 0.96, 0.95);
+            const fillW = Math.max(this._fraction > 0.005 ? trackH : 0, w * this._fraction);
+            if (fillW > 0) {
+                roundedRect(cr, 0, y, fillW, trackH, r);
+                const grad = new Cairo.LinearGradient(0, 0, w, 0);
+                if (this._palette === 'fire') {
+                    grad.addColorStopRGBA(0, 0.96, 0.62, 0.24, 0.95);
+                    grad.addColorStopRGBA(1, 0.94, 0.36, 0.34, 0.95);
+                } else if (this._palette === 'rgb') {
+                    grad.addColorStopRGBA(0, 0.55, 0.36, 0.96, 0.95);
+                    grad.addColorStopRGBA(1, 0.13, 0.83, 0.93, 0.95);
+                } else if (this._palette === 'muted') {
+                    grad.addColorStopRGBA(0, 0.56, 0.72, 0.88, 0.65);
+                    grad.addColorStopRGBA(1, 0.30, 0.58, 0.88, 0.78);
+                } else {
+                    grad.addColorStopRGBA(0, 0.13, 0.83, 0.93, 0.95);
+                    grad.addColorStopRGBA(1, 0.23, 0.51, 0.96, 0.95);
+                }
+                cr.setSource(grad);
+                cr.fill();
             }
-            cr.setSource(grad);
-            cr.fill();
-        }
 
-        if (this._marker !== null) {
-            const mx = clamp(w * this._marker, 2, w - 2);
-            cr.setSourceRGBA(1, 1, 1, 0.92);
-            cr.setLineWidth(2);
-            cr.moveTo(mx, Math.max(1, y - 2));
-            cr.lineTo(mx, Math.min(h - 1, y + trackH + 2));
-            cr.stroke();
-        }
+            if (this._marker !== null) {
+                const mx = clamp(w * this._marker, 2, w - 2);
+                cr.setSourceRGBA(1, 1, 1, 0.9);
+                cr.setLineWidth(2);
+                cr.moveTo(mx, y - 2);
+                cr.lineTo(mx, y + trackH + 2);
+                cr.stroke();
+            }
 
-        if (this._interactive) {
-            const kx = clamp(w * this._fraction, 6, w - 6);
-            cr.arc(kx, h / 2, Math.min(6.5, h / 2 - 1), 0, Math.PI * 2);
-            cr.setSourceRGBA(1, 1, 1, this._dragging ? 1.0 : 0.92);
-            cr.fill();
+            if (this._interactive) {
+                const kx = clamp(w * this._fraction, trackH / 2, w - trackH / 2);
+                cr.arc(kx, h / 2, trackH / 2 + 2, 0, Math.PI * 2);
+                cr.setSourceRGBA(0.05, 0.08, 0.14, 0.65);
+                cr.fill();
+                cr.arc(kx, h / 2, trackH / 2 + 0.5, 0, Math.PI * 2);
+                cr.setSourceRGBA(1, 1, 1, 0.96);
+                cr.fill();
+            }
+        } finally {
+            cr.$dispose();
         }
-
-        cr.$dispose();
     }
 });
 
 // ---------------------------------------------------------------------------------------------
-// Tab 2 Controller
+// Tab Factory
 // ---------------------------------------------------------------------------------------------
 
-const MIN_DAEMON_VERSION = '1.2.0';
+export function createHardwareTab({runHwCmd, installDaemon = null, scheduleFit}) {
+    const actor = new St.BoxLayout({
+        orientation: VERT,
+        style_class: 'ac-tab-page ac-hardware ac-hw-root',
+        x_expand: true,
+    });
 
-function versionLt(cur, min) {
-    if (!cur || typeof cur !== 'string')
-        return true;
-    const a = cur.split('.').map(n => parseInt(n, 10) || 0);
-    const b = min.split('.').map(n => parseInt(n, 10) || 0);
-    for (let i = 0; i < 3; i++) {
-        if ((a[i] || 0) !== (b[i] || 0))
-            return (a[i] || 0) < (b[i] || 0);
-    }
-    return false;
-}
-
-export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, scheduleFit = null}) {
-    let destroyed = false;
-    let subTab = 'fans';
+    let activeSub = 'fans';
     let lastSnap = null;
     let fanSig = '';
-    const fanCards = new Map();
     let profileSig = '';
-    const profileBtns = new Map();
-    let govSig = '';
-    const govBtns = new Map();
-    let eppSig = '';
-    const eppBtns = new Map();
+    let destroyed = false;
+    let feedbackTimerId = 0;
+    let errorTimerId = 0;
+    let daemonUpgrading = false;
+    const fanCards = new Map();
 
-    const actor = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-root'});
-
-    // 1. Live CPU & GPU thermal + watt strip
-    const thermalsStrip = new St.BoxLayout({style_class: 'ac-hw-thermals', x_expand: true});
-    const makeMetric = (key, dotCls) => {
+    // 1. Live CPU / GPU Thermal Strip
+    const thermStrip = new St.BoxLayout({style_class: 'ac-hw-thermals', x_expand: true});
+    const makeMetricPill = (dotCls, key) => {
         const pill = new St.BoxLayout({style_class: 'ac-hw-metric', x_expand: true, y_align: ALIGN.CENTER});
-        const dot = new St.Widget({style_class: `ac-hw-dot ${dotCls}`, y_align: ALIGN.CENTER});
-        const kLbl = new St.Label({text: key, style_class: 'ac-hw-metric-key', y_align: ALIGN.CENTER});
-        const vLbl = new St.Label({text: '–', style_class: 'ac-hw-metric-val', y_align: ALIGN.CENTER});
-        const sLbl = new St.Label({text: '', style_class: 'ac-hw-metric-sub', x_expand: true, x_align: ALIGN.END, y_align: ALIGN.CENTER});
-        pill.add_child(dot);
-        pill.add_child(kLbl);
-        pill.add_child(vLbl);
-        pill.add_child(sLbl);
-        return {pill, vLbl, sLbl};
+        pill.add_child(new St.Widget({style_class: `ac-hw-dot ${dotCls}`, y_align: ALIGN.CENTER}));
+        pill.add_child(new St.Label({text: key, style_class: 'ac-hw-metric-key', y_align: ALIGN.CENTER}));
+        const val = new St.Label({text: '–', style_class: 'ac-hw-metric-val', y_align: ALIGN.CENTER});
+        const sub = new St.Label({text: '', style_class: 'ac-hw-metric-sub', x_expand: true, x_align: ALIGN.END, y_align: ALIGN.CENTER});
+        pill.add_child(val);
+        pill.add_child(sub);
+        return {pill, val, sub};
     };
-    const cpuPill = makeMetric('CPU', 'ac-hw-dot-cpu');
-    const gpuPill = makeMetric('GPU', 'ac-hw-dot-gpu');
-    thermalsStrip.add_child(cpuPill.pill);
-    thermalsStrip.add_child(gpuPill.pill);
-    actor.add_child(thermalsStrip);
+    const cpuPill = makeMetricPill('ac-hw-dot-cpu', 'CPU');
+    const gpuPill = makeMetricPill('ac-hw-dot-gpu', 'GPU');
+    thermStrip.add_child(cpuPill.pill);
+    thermStrip.add_child(gpuPill.pill);
+    actor.add_child(thermStrip);
 
-    // 2. Notice strip (conflicts / read-only daemon / outdated daemon with 1-click pkexec password popup)
+    // 2. Daemon Status / Upgrade Notice Banner (hidden when healthy)
     const noticeBox = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-notice', visible: false});
-    const noticeTitle = new St.Label({style_class: 'ac-hw-notice-title'});
-    const noticeText = new St.Label({style_class: 'ac-hw-notice-text'});
+    const noticeTitle = new St.Label({text: '', style_class: 'ac-hw-notice-title'});
+    const noticeText = new St.Label({text: '', style_class: 'ac-hw-notice-text'});
     noticeText.clutter_text.line_wrap = true;
     const noticeActionBtn = new St.Button({
         label: 'Upgrade Daemon (Password)',
-        style_class: 'ac-hw-btn ac-hw-btn-fire',
-        visible: false,
+        style_class: 'ac-hw-apply-btn',
         can_focus: true,
-        x_expand: true,
+        visible: false,
+        x_align: ALIGN.START,
     });
     noticeBox.add_child(noticeTitle);
     noticeBox.add_child(noticeText);
     noticeBox.add_child(noticeActionBtn);
     actor.add_child(noticeBox);
 
-    let daemonUpgrading = false;
-    const triggerDaemonUpgrade = async (afterArgs = null) => {
-        if (!installDaemon || daemonUpgrading)
-            return;
-        daemonUpgrading = true;
-        noticeActionBtn.reactive = false;
-        noticeActionBtn.label = 'Waiting for password…';
-        showFeedback('Enter password in popup to upgrade hardware daemon…');
-        try {
-            await installDaemon();
-            if (destroyed)
-                return;
-            showFeedback(`Daemon upgraded to v${MIN_DAEMON_VERSION} · applying settings…`);
-            if (afterArgs)
-                await runHwCmd(afterArgs);
-        } catch (err) {
-            if (!destroyed) {
-                noticeBox.visible = true;
-                noticeTitle.text = 'Daemon upgrade failed';
-                noticeText.text = `${err?.message || err}`.slice(0, 180);
-            }
-        } finally {
-            daemonUpgrading = false;
-            if (!destroyed) {
-                noticeActionBtn.reactive = true;
-                noticeActionBtn.label = 'Upgrade Daemon (Password)';
-            }
+    // 3. Sticky Dismissible Error Banner (never overwritten by 1 Hz frames!)
+    const errBanner = new St.BoxLayout({style_class: 'ac-hw-err-banner', visible: false, x_expand: true, y_align: ALIGN.CENTER});
+    const errText = new St.Label({text: '', style_class: 'ac-hw-err-text', x_expand: true, y_align: ALIGN.CENTER});
+    errText.clutter_text.line_wrap = true;
+    const errClose = new St.Button({label: '×', style_class: 'ac-hw-err-close', can_focus: true, y_align: ALIGN.CENTER});
+    errClose.connect('clicked', () => {
+        if (errorTimerId) {
+            GLib.source_remove(errorTimerId);
+            errorTimerId = 0;
         }
-    };
-    noticeActionBtn.connect('clicked', () => triggerDaemonUpgrade(null));
-
-    const runHwCmd = args => Promise.resolve(rawRunHwCmd(args)).then(res => {
-        if (destroyed)
-            return res;
-        if (res && typeof res === 'object') {
-            if (res.ok === false && res.error) {
-                noticeBox.visible = true;
-                noticeTitle.text = 'Hardware command rejected';
-                noticeText.text = `${res.error}`.slice(0, 180);
-            } else if (res.last_action_note) {
-                showFeedback(res.last_action_note);
-            }
-        }
-        return res;
-    }).catch(err => {
-        if (!destroyed && err) {
-            noticeBox.visible = true;
-            noticeTitle.text = 'Hardware command failed';
-            noticeText.text = `${err?.message || err}`.slice(0, 180);
-        }
+        errBanner.visible = false;
+        scheduleFit?.();
     });
+    errBanner.add_child(errText);
+    errBanner.add_child(errClose);
+    actor.add_child(errBanner);
 
-    // Inline confirmation banner inside Hardware tab (instant proof that fan/temp commands applied)
-    let feedbackTimerId = 0;
-    const feedbackBar = new St.Label({
-        text: '',
-        style_class: 'ac-hw-feedback',
-        visible: false,
-        x_expand: true,
-    });
-    feedbackBar.clutter_text.line_wrap = true;
-    actor.add_child(feedbackBar);
+    // 4. Positive Action Feedback Strip
+    const feedbackLbl = new St.Label({text: '', style_class: 'ac-hw-feedback', visible: false});
+    feedbackLbl.clutter_text.line_wrap = true;
+    actor.add_child(feedbackLbl);
 
     const showFeedback = msg => {
         if (destroyed || !msg)
             return;
-        feedbackBar.text = `✓ ${msg}`;
-        feedbackBar.visible = true;
+        feedbackLbl.text = msg;
+        feedbackLbl.visible = true;
         if (feedbackTimerId) {
             GLib.source_remove(feedbackTimerId);
             feedbackTimerId = 0;
@@ -421,22 +373,100 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
         feedbackTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 4, () => {
             feedbackTimerId = 0;
             if (!destroyed)
-                feedbackBar.visible = false;
+                feedbackLbl.visible = false;
             return GLib.SOURCE_REMOVE;
         });
     };
 
-    // 3. Sub-tab switcher: Fans | Power | Lights
+    const clearError = () => {
+        if (errorTimerId) {
+            GLib.source_remove(errorTimerId);
+            errorTimerId = 0;
+        }
+        if (!destroyed) {
+            errBanner.visible = false;
+            scheduleFit?.();
+        }
+    };
+
+    const showError = msg => {
+        if (destroyed || !msg)
+            return;
+        errText.text = msg;
+        errBanner.visible = true;
+        scheduleFit?.();
+        if (errorTimerId) {
+            GLib.source_remove(errorTimerId);
+            errorTimerId = 0;
+        }
+        errorTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 9, () => {
+            errorTimerId = 0;
+            if (!destroyed)
+                errBanner.visible = false;
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+
+    const sendCmd = async (args, pendingMsg = null) => {
+        if (pendingMsg)
+            showFeedback(pendingMsg);
+        try {
+            const res = await runHwCmd(args);
+            if (destroyed)
+                return res;
+            if (res?.ok === false || res?.error)
+                showError(res?.error || `Command failed: ${args.join(' ')}`);
+            else if (res?.last_action_note)
+                showFeedback(res.last_action_note);
+            return res;
+        } catch (e) {
+            if (!destroyed)
+                showError(e?.message || `Command failed: ${args.join(' ')}`);
+            return null;
+        }
+    };
+
+    const triggerDaemonUpgrade = (afterCmd = null) => {
+        if (!installDaemon || daemonUpgrading)
+            return;
+        daemonUpgrading = true;
+        noticeActionBtn.reactive = false;
+        noticeActionBtn.label = 'Waiting for password…';
+        showFeedback('Enter your password in the system dialog to upgrade ai-controld…');
+        installDaemon().then(async () => {
+            if (destroyed)
+                return;
+            daemonUpgrading = false;
+            noticeActionBtn.reactive = true;
+            noticeActionBtn.label = 'Upgrade Daemon (Password)';
+            if (afterCmd)
+                await sendCmd(afterCmd);
+            else
+                showFeedback(`ai-controld upgraded to v${MIN_DAEMON_VERSION}`);
+        }).catch(err => {
+            if (destroyed)
+                return;
+            daemonUpgrading = false;
+            noticeActionBtn.reactive = true;
+            noticeActionBtn.label = 'Upgrade Daemon (Password)';
+            showError(err?.message || 'Daemon upgrade cancelled');
+        });
+    };
+    noticeActionBtn.connect('clicked', () => triggerDaemonUpgrade());
+
+    // 5. Sub-tab Bar (Cooling | Performance | Lighting)
     const subBar = new St.BoxLayout({style_class: 'ac-hw-subtabs', x_expand: true});
     const subButtons = new Map();
     const panes = {};
 
     const selectSubTab = key => {
-        subTab = key;
-        for (const [k, b] of subButtons)
-            b.checked = k === key;
-        for (const [k, p] of Object.entries(panes))
-            p.visible = k === key;
+        if (!panes[key])
+            return;
+        activeSub = key;
+        for (const [k, btn] of subButtons)
+            btn.checked = k === key;
+        for (const [k, pane] of Object.entries(panes))
+            pane.visible = k === key;
         scheduleFit?.();
     };
 
@@ -445,10 +475,9 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
             label: s.label,
             style_class: `ac-hw-subtab ${s.cls}`.trim(),
             toggle_mode: true,
-            checked: s.key === subTab,
+            checked: s.key === activeSub,
             x_expand: true,
             can_focus: true,
-            accessible_name: `Hardware ${s.label}`,
         });
         btn.connect('clicked', () => selectSubTab(s.key));
         subBar.add_child(btn);
@@ -457,12 +486,12 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
     actor.add_child(subBar);
 
     // =========================================================================================
-    // Sub-tab A: Individual Fans + Hard Max Temp Guard
+    // Sub-tab A: Cooling (Boot-Safe Max Temp Guard + Quick Cooling + Individual Fans Drawer)
     // =========================================================================================
     const fansPane = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-pane'});
     panes.fans = fansPane;
 
-    // Max Temp Guard card (enforces <= 70°C hard ceiling via RAPL + Turbo + G-Mode fans)
+    // Max Temp Guard card (boot-safe 60°C–80°C ceiling with non-starving hardware floors)
     const guardCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card ac-hw-guard-card'});
     const guardHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
     guardHead.add_child(new St.Label({text: 'Max Temp Guard', style_class: 'ac-hw-card-title', x_expand: true, y_align: ALIGN.CENTER}));
@@ -491,23 +520,23 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
                 for (const [k, b] of guardBtns)
                     b.checked = k === key;
                 guardBadge.text = preset.val === null ? 'Off' : `≤ ${preset.val}°C Armed`;
-                const needsUpgrade = Boolean(
-                    installDaemon
-                    && preset.val !== null
-                    && preset.val < 45
-                    && versionLt(lastSnap?.version, MIN_DAEMON_VERSION)
-                );
-                if (needsUpgrade) {
-                    triggerDaemonUpgrade(['temp-cap', key]);
-                    return;
-                }
                 showFeedback(preset.val === null ? 'Thermal Guard disabled' : `Applying <= ${preset.val}°C Thermal Guard…`);
                 runHwCmd(['temp-cap', key]).then(res => {
-                    if (destroyed || !installDaemon || preset.val === null)
+                    if (destroyed)
                         return;
-                    const applied = res?.power?.max_temp_c;
-                    if (Number.isFinite(applied) && applied > preset.val)
-                        triggerDaemonUpgrade(['temp-cap', key]);
+                    if (res && (res.ok === false || res.error)) {
+                        pendingTempCap = undefined;
+                        pendingTempCapUntilMs = 0;
+                        showError(res.error || 'Could not apply Thermal Guard ceiling');
+                    } else {
+                        clearError();
+                    }
+                }).catch(err => {
+                    if (destroyed)
+                        return;
+                    pendingTempCap = undefined;
+                    pendingTempCapUntilMs = 0;
+                    showError(String(err?.message || err || 'Could not apply Thermal Guard ceiling'));
                 });
             });
             guardRow.add_child(btn);
@@ -516,12 +545,28 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
         guardCard.add_child(guardRow);
     }
     const guardNoteLbl = new St.Label({
-        text: 'Locks CPU/GPU <= ceiling using P-State, RAPL, Turbo cut & Max Fans',
+        text: 'Select 60°C–80°C for safe cooling (disarms on reboot · >=30W floor)',
         style_class: 'ac-hw-card-sub',
     });
     guardNoteLbl.clutter_text.line_wrap = true;
     guardCard.add_child(guardNoteLbl);
     fansPane.add_child(guardCard);
+
+    // Quick Fan Controls Card
+    const fanQuickCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
+    const fanQuickHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+    fanQuickHead.add_child(new St.Label({text: 'Fan Cooling', style_class: 'ac-hw-card-title', x_expand: true, y_align: ALIGN.CENTER}));
+    const fanSummaryVal = new St.Label({text: '—', style_class: 'ac-hw-card-sub', y_align: ALIGN.CENTER});
+    fanQuickHead.add_child(fanSummaryVal);
+    fanQuickCard.add_child(fanQuickHead);
+
+    const guardOverrideNote = new St.Label({
+        text: 'Fans are currently held at 100% by Max Temp Guard.',
+        style_class: 'ac-hw-notice-text',
+        visible: false,
+    });
+    guardOverrideNote.clutter_text.line_wrap = true;
+    fanQuickCard.add_child(guardOverrideNote);
 
     const masterRow = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
     const allAutoBtn = new St.Button({label: 'All Auto', style_class: 'ac-hw-btn', x_expand: true, can_focus: true});
@@ -535,10 +580,9 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
             entry.ctrlWrap.visible = false;
             entry.slimBar.visible = true;
         }
-        showFeedback('Applying All Auto (EC control)…');
-        runHwCmd(['auto-all']);
+        sendCmd(['auto-all'], 'Setting all fans to Auto…');
     });
-    const allMaxBtn = new St.Button({label: 'All MAX (100%)', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
+    const allMaxBtn = new St.Button({label: 'All MAX', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
     allMaxBtn.connect('clicked', () => {
         const until = Date.now() + 1500;
         for (const entry of fanCards.values()) {
@@ -548,618 +592,638 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
                 b.checked = mk === 'max';
             entry.ctrlWrap.visible = false;
             entry.slimBar.visible = true;
-            entry.slimBar.setValues(1.0, null, 'fire');
         }
-        showFeedback('Engaging All MAX (255/255 full overdrive)…');
-        runHwCmd(['max-all']);
+        sendCmd(['max-all'], 'Engaging maximum fan cooling…');
     });
     masterRow.add_child(allAutoBtn);
     masterRow.add_child(allMaxBtn);
-    fansPane.add_child(masterRow);
+    fanQuickCard.add_child(masterRow);
+    fansPane.add_child(fanQuickCard);
 
+    // Individual Fans Drawer (collapsed by default for a clean top view!)
+    const fansDrawer = makeDrawer('Individual Fans', {
+        summary: '4 fans',
+        onToggle: () => scheduleFit?.(),
+    });
     const fansList = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-pane'});
-    fansList.add_child(new St.Label({text: 'Waiting for fan telemetry…', style_class: 'ac-hw-card-sub', x_align: ALIGN.CENTER}));
-    fansPane.add_child(fansList);
+    fansDrawer.body.add_child(fansList);
+    fansPane.add_child(fansDrawer.box);
     actor.add_child(fansPane);
 
-    const fanPeakMax = fan => Math.max(fan.observed_max_rpm || 0, fan.hw_max_rpm || 0, fan.rpm || 0, 5000);
-
     const createFanCard = fan => {
-        const idx = fan.index;
-        const card = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
+        const card = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card ac-hw-fan-card'});
 
         const top = new St.BoxLayout({style_class: 'ac-hw-fan-top', x_expand: true, y_align: ALIGN.CENTER});
-        const dot = new St.Widget({
-            style_class: `ac-hw-dot ${fan.role === 'gpu' ? 'ac-hw-dot-gpu' : 'ac-hw-dot-cpu'}`,
-            y_align: ALIGN.CENTER,
-        });
+        const dotCls = fan.role === 'gpu' ? 'ac-hw-dot-gpu' : 'ac-hw-dot-cpu';
+        top.add_child(new St.Widget({style_class: `ac-hw-dot ${dotCls}`, y_align: ALIGN.CENTER}));
         const nameLbl = new St.Label({text: fan.label, style_class: 'ac-hw-fan-name', x_expand: true, y_align: ALIGN.CENTER});
-        const rpmLbl = new St.Label({text: '0 RPM', style_class: 'ac-hw-fan-rpm', y_align: ALIGN.CENTER});
-        const metaLbl = new St.Label({text: '0%', style_class: 'ac-hw-fan-meta', y_align: ALIGN.CENTER});
-        top.add_child(dot);
+        const rpmLbl = new St.Label({text: `${fan.rpm} RPM`, style_class: 'ac-hw-fan-rpm', y_align: ALIGN.CENTER});
         top.add_child(nameLbl);
         top.add_child(rpmLbl);
-        top.add_child(metaLbl);
         card.add_child(top);
+
+        const metaRow = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+        const metaLbl = new St.Label({text: '', style_class: 'ac-hw-fan-meta', x_expand: true});
+        const flagChip = new St.Label({text: '', style_class: 'ac-hw-flag-chip', visible: false});
+        metaRow.add_child(metaLbl);
+        metaRow.add_child(flagChip);
+        card.add_child(metaRow);
 
         const modeStrip = new St.BoxLayout({style_class: 'ac-hw-mode-strip', x_expand: true});
         const modeBtns = new Map();
-        const slimBar = new HwDragBar({interactive: false, palette: 'cyan'});
-        const ctrlWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-target-row', visible: false});
-        const sliderRow = new St.BoxLayout({style_class: 'ac-hw-slider-row', x_expand: true, y_align: ALIGN.CENTER});
-        const minusBtn = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Decrease ${fan.label}`});
-        const plusBtn = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Increase ${fan.label}`});
-        const targetLbl = new St.Label({text: '', style_class: 'ac-hw-target-label', x_expand: true, y_align: ALIGN.CENTER});
-        const flagChip = new St.Label({text: '', style_class: 'ac-hw-flag-chip', visible: false, y_align: ALIGN.CENTER});
-        const applyBtn = new St.Button({
-            label: 'Apply',
-            style_class: 'ac-hw-apply-btn',
-            can_focus: true,
-            y_align: ALIGN.CENTER,
-            accessible_name: `Apply ${fan.label}`,
-        });
+        const entry = {
+            index: fan.index,
+            card,
+            nameLbl,
+            rpmLbl,
+            metaLbl,
+            flagChip,
+            modeBtns,
+            mode: fan.mode,
+            pendingMode: null,
+            pendingUntilMs: 0,
+            observedMax: Math.max(fan.observed_max_rpm || 5000, fan.hw_max_rpm || 3000, 3000),
+            targetBoostPct: fan.boost_pct || 50,
+            targetRpm: fan.target_rpm || 3500,
+            applyTimerId: 0,
+        };
 
-        let applyFlashTimerId = 0;
-        const flashApplied = () => {
+        const flashApplied = (labelText, ok = true) => {
             if (destroyed)
                 return;
-            applyBtn.label = '✓ Set';
-            applyBtn.add_style_class_name('ac-hw-apply-done');
-            if (applyFlashTimerId) {
-                GLib.source_remove(applyFlashTimerId);
-                applyFlashTimerId = 0;
+            if (entry.applyTimerId) {
+                GLib.source_remove(entry.applyTimerId);
+                entry.applyTimerId = 0;
             }
-            applyFlashTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1200, () => {
-                applyFlashTimerId = 0;
+            if (ok) {
+                entry.applyBtn.label = 'Applied';
+                entry.applyBtn.add_style_class_name('ac-hw-apply-done');
+                showFeedback(labelText);
+            } else {
+                entry.applyBtn.label = 'Apply';
+                entry.applyBtn.remove_style_class_name('ac-hw-apply-done');
+            }
+            entry.applyTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+                entry.applyTimerId = 0;
                 if (!destroyed) {
-                    applyBtn.label = 'Apply';
-                    applyBtn.remove_style_class_name('ac-hw-apply-done');
+                    entry.applyBtn.label = 'Apply';
+                    entry.applyBtn.remove_style_class_name('ac-hw-apply-done');
                 }
                 return GLib.SOURCE_REMOVE;
             });
         };
 
-        const commitDraft = (entry, modeOverride = null) => {
-            const f = entry.lastFan;
-            if (!f)
-                return;
-            const m = modeOverride ?? entry.pendingMode ?? f.mode;
-            entry.pendingMode = m;
-            entry.pendingUntilMs = Date.now() + 1500;
-            if (m === 'boost') {
-                const raw = clamp(Math.round(entry.draftBoostRaw ?? f.target_boost_raw ?? f.boost_raw ?? 128), 0, 255);
-                entry.draftBoostRaw = raw;
-                targetLbl.text = `Boost ${Math.round(raw * 100 / 255)}% (${raw}/255)`;
-                flashApplied();
-                showFeedback(`Applying ${f.label} -> Boost ${Math.round(raw * 100 / 255)}%…`);
-                runHwCmd(['fan', String(idx), 'boost', String(raw), '--raw']);
-            } else if (m === 'rpm') {
-                const maxRpm = fanPeakMax(f) + 400;
-                const rpm = clamp(Math.round((entry.draftTargetRpm ?? f.target_rpm ?? f.rpm ?? 4000) / 50) * 50, 0, maxRpm);
-                entry.draftTargetRpm = rpm;
-                targetLbl.text = `Target ${rpm} RPM (max ~${fanPeakMax(f)})`;
-                flashApplied();
-                showFeedback(`Applying ${f.label} -> ${rpm} RPM…`);
-                runHwCmd(['fan', String(idx), 'rpm', String(rpm)]);
-            } else if (m === 'auto' || m === 'max') {
-                showFeedback(`Applying ${f.label} -> ${m.toUpperCase()}…`);
-                runHwCmd(['fan', String(idx), m]);
+        const commitCurrent = () => {
+            const effMode = entry.pendingMode || entry.mode;
+            if (effMode === 'boost') {
+                const p = clamp(Math.round(entry.targetBoostPct), 0, 100);
+                sendCmd(['fan', `${entry.index}`, 'boost', `${p}`]).then(res => {
+                    if (res && res.ok !== false && !res.error)
+                        flashApplied(`${entry.nameLbl.text} set to ${p}%`, true);
+                });
+            } else if (effMode === 'rpm') {
+                const r = Math.round(clamp(entry.targetRpm, 1000, Math.max(entry.observedMax + 800, 6500)) / 100) * 100;
+                sendCmd(['fan', `${entry.index}`, 'rpm', `${r}`]).then(res => {
+                    if (res && res.ok !== false && !res.error)
+                        flashApplied(`${entry.nameLbl.text} targeting ${r} RPM`, true);
+                });
             }
         };
 
         for (const m of FAN_MODES) {
-            const btn = new St.Button({
+            const b = new St.Button({
                 label: m.label,
                 style_class: `ac-hw-mode-btn ${m.cls}`.trim(),
                 toggle_mode: true,
+                checked: fan.mode === m.key,
                 x_expand: true,
                 can_focus: true,
-                accessible_name: `${fan.label} ${m.label}`,
             });
-            btn.connect('clicked', () => {
-                const entry = fanCards.get(idx);
-                const f = entry?.lastFan;
-                if (!entry || !f)
-                    return;
+            b.connect('clicked', () => {
                 entry.pendingMode = m.key;
-                entry.pendingUntilMs = Date.now() + 1500;
-                for (const [mk, b] of modeBtns)
-                    b.checked = mk === m.key;
-                if (m.key === 'auto' || m.key === 'max') {
-                    ctrlWrap.visible = false;
-                    slimBar.visible = true;
-                    if (m.key === 'max')
-                        slimBar.setValues(1.0, null, 'fire');
-                    commitDraft(entry, m.key);
+                entry.pendingUntilMs = Date.now() + 1800;
+                for (const [mk, mb] of modeBtns)
+                    mb.checked = mk === m.key;
+                if (m.key === 'auto') {
+                    entry.ctrlWrap.visible = false;
+                    entry.slimBar.visible = true;
+                    sendCmd(['fan', `${entry.index}`, 'auto'], `${entry.nameLbl.text} → Auto`);
+                } else if (m.key === 'max') {
+                    entry.ctrlWrap.visible = false;
+                    entry.slimBar.visible = true;
+                    sendCmd(['fan', `${entry.index}`, 'max'], `${entry.nameLbl.text} → MAX`);
                 } else if (m.key === 'boost') {
-                    ctrlWrap.visible = true;
-                    slimBar.visible = false;
-                    const raw = (f.boost_raw > 0 ? f.boost_raw : 179); // default 70% when toggling Boost
-                    entry.draftBoostRaw = raw;
-                    dragBar.setValues(raw / 255, null, 'cyan');
-                    commitDraft(entry, 'boost');
+                    const pct = entry.targetBoostPct > 0 ? entry.targetBoostPct : 65;
+                    entry.targetBoostPct = pct;
+                    entry.ctrlWrap.visible = true;
+                    entry.slimBar.visible = false;
+                    entry.targetLbl.text = `Target ${pct}%`;
+                    entry.dragBar.setValues(pct / 100, null, 'cyan');
+                    commitCurrent();
                 } else if (m.key === 'rpm') {
-                    ctrlWrap.visible = true;
-                    slimBar.visible = false;
-                    const cur = f.target_rpm > 0 ? f.target_rpm : Math.max(3500, Math.round((f.rpm || 4000) / 100) * 100);
-                    entry.draftTargetRpm = cur;
-                    const maxRpm = fanPeakMax(f) + 400;
-                    dragBar.setValues(clamp(cur / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
-                    commitDraft(entry, 'rpm');
+                    const rpm = entry.targetRpm >= 1500 ? entry.targetRpm : Math.round(entry.observedMax * 0.65 / 100) * 100;
+                    entry.targetRpm = rpm;
+                    entry.ctrlWrap.visible = true;
+                    entry.slimBar.visible = false;
+                    entry.targetLbl.text = `Target ${rpm} RPM`;
+                    const ceiling = Math.max(entry.observedMax, 5500);
+                    entry.dragBar.setValues(rpm / ceiling, null, 'cyan');
+                    commitCurrent();
                 }
                 scheduleFit?.();
             });
-            modeStrip.add_child(btn);
-            modeBtns.set(m.key, btn);
+            modeStrip.add_child(b);
+            modeBtns.set(m.key, b);
         }
         card.add_child(modeStrip);
+
+        const slimBar = new HwDragBar({interactive: false, palette: 'cyan'});
         card.add_child(slimBar);
 
+        const ctrlWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-target-row', visible: false});
+        const targetHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+        const targetLbl = new St.Label({text: '', style_class: 'ac-hw-target-label', x_expand: true, y_align: ALIGN.CENTER});
+        const applyBtn = new St.Button({
+            label: 'Apply',
+            style_class: 'ac-hw-apply-btn',
+            can_focus: true,
+            y_align: ALIGN.CENTER,
+        });
+        applyBtn.connect('clicked', () => commitCurrent());
+        targetHead.add_child(targetLbl);
+        targetHead.add_child(applyBtn);
+
+        const sliderRow = new St.BoxLayout({style_class: 'ac-hw-slider-row', x_expand: true, y_align: ALIGN.CENTER});
+        const minusBtn = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true});
+        const plusBtn = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true});
         const dragBar = new HwDragBar({
             interactive: true,
             palette: 'cyan',
             onPreview: frac => {
-                const entry = fanCards.get(idx);
-                const f = entry?.lastFan;
-                if (!entry || !f)
-                    return;
-                const mode = entry.pendingMode ?? f.mode;
-                if (mode === 'boost') {
-                    const raw = clamp(Math.round(frac * 255), 0, 255);
-                    entry.draftBoostRaw = raw;
-                    targetLbl.text = `Boost ${Math.round(frac * 100)}% (${raw}/255)`;
-                } else if (mode === 'rpm') {
-                    const maxRpm = fanPeakMax(f) + 400;
-                    const rpm = clamp(Math.round((frac * maxRpm) / 100) * 100, 0, maxRpm);
-                    entry.draftTargetRpm = rpm;
-                    targetLbl.text = `Target ${rpm} RPM`;
+                const effMode = entry.pendingMode || entry.mode;
+                if (effMode === 'boost') {
+                    const p = Math.round(frac * 100);
+                    entry.targetBoostPct = p;
+                    targetLbl.text = `Target ${p}%`;
+                } else {
+                    const ceiling = Math.max(entry.observedMax, 5500);
+                    const r = Math.round(clamp(frac * ceiling, 1200, ceiling) / 100) * 100;
+                    entry.targetRpm = r;
+                    targetLbl.text = `Target ${r} RPM`;
                 }
             },
-            onCommit: frac => {
-                const entry = fanCards.get(idx);
-                const f = entry?.lastFan;
-                if (!entry || !f)
-                    return;
-                const mode = entry.pendingMode ?? f.mode;
-                if (mode === 'boost') {
-                    entry.draftBoostRaw = clamp(Math.round(frac * 255), 0, 255);
-                    commitDraft(entry, 'boost');
-                } else if (mode === 'rpm') {
-                    const maxRpm = fanPeakMax(f) + 400;
-                    entry.draftTargetRpm = clamp(Math.round((frac * maxRpm) / 100) * 100, 0, maxRpm);
-                    commitDraft(entry, 'rpm');
-                }
-            },
+            onCommit: () => commitCurrent(),
         });
 
-        const stepFan = dir => {
-            const entry = fanCards.get(idx);
-            const f = entry?.lastFan;
-            if (!entry || !f)
-                return;
-            const mode = entry.pendingMode ?? f.mode;
-            if (mode === 'boost') {
-                const baseRaw = entry.draftBoostRaw ?? f.target_boost_raw ?? f.boost_raw ?? 0;
-                const nextPct = clamp(Math.round(baseRaw * 100 / 255) + dir * 5, 0, 100);
-                const nextRaw = clamp(Math.round(nextPct * 255 / 100), 0, 255);
-                entry.draftBoostRaw = nextRaw;
-                dragBar.setValues(nextRaw / 255, null, 'cyan');
-                commitDraft(entry, 'boost');
-            } else if (mode === 'rpm') {
-                const maxRpm = fanPeakMax(f) + 400;
-                const cur = entry.draftTargetRpm ?? f.target_rpm ?? f.rpm ?? 3500;
-                const nextRpm = clamp(Math.round((cur + dir * 250) / 50) * 50, 0, maxRpm);
-                entry.draftTargetRpm = nextRpm;
-                dragBar.setValues(clamp(nextRpm / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
-                commitDraft(entry, 'rpm');
+        const stepBy = dir => {
+            const effMode = entry.pendingMode || entry.mode;
+            if (effMode === 'boost') {
+                entry.targetBoostPct = clamp(entry.targetBoostPct + dir * 5, 0, 100);
+                targetLbl.text = `Target ${entry.targetBoostPct}%`;
+                dragBar.setValues(entry.targetBoostPct / 100, null, 'cyan');
+            } else {
+                const ceiling = Math.max(entry.observedMax + 500, 6000);
+                entry.targetRpm = clamp(entry.targetRpm + dir * 200, 1200, ceiling);
+                targetLbl.text = `Target ${entry.targetRpm} RPM`;
+                dragBar.setValues(entry.targetRpm / ceiling, null, 'cyan');
             }
+            commitCurrent();
         };
-        minusBtn.connect('clicked', () => stepFan(-1));
-        plusBtn.connect('clicked', () => stepFan(+1));
-        applyBtn.connect('clicked', () => {
-            const entry = fanCards.get(idx);
-            if (entry)
-                commitDraft(entry);
-        });
+        minusBtn.connect('clicked', () => stepBy(-1));
+        plusBtn.connect('clicked', () => stepBy(1));
 
         sliderRow.add_child(minusBtn);
         sliderRow.add_child(dragBar);
         sliderRow.add_child(plusBtn);
+        ctrlWrap.add_child(targetHead);
         ctrlWrap.add_child(sliderRow);
-
-        const targetRow = new St.BoxLayout({style_class: 'ac-hw-target-row', x_expand: true, y_align: ALIGN.CENTER});
-        targetRow.add_child(targetLbl);
-        targetRow.add_child(flagChip);
-        targetRow.add_child(applyBtn);
-        ctrlWrap.add_child(targetRow);
         card.add_child(ctrlWrap);
 
-        return {
-            index: idx, card, nameLbl, rpmLbl, metaLbl, modeBtns, slimBar,
-            ctrlWrap, minusBtn, plusBtn, dragBar, targetLbl, flagChip, applyBtn,
-            lastFan: fan,
-            pendingMode: null,
-            pendingUntilMs: 0,
-            draftBoostRaw: fan.target_boost_raw ?? fan.boost_raw ?? 0,
-            draftTargetRpm: fan.target_rpm ?? fan.rpm ?? 3500,
-            destroyTimer() {
-                if (applyFlashTimerId) {
-                    GLib.source_remove(applyFlashTimerId);
-                    applyFlashTimerId = 0;
-                }
-            },
+        entry.slimBar = slimBar;
+        entry.ctrlWrap = ctrlWrap;
+        entry.targetLbl = targetLbl;
+        entry.dragBar = dragBar;
+        entry.minusBtn = minusBtn;
+        entry.plusBtn = plusBtn;
+        entry.applyBtn = applyBtn;
+        entry.destroyTimer = () => {
+            if (entry.applyTimerId) {
+                GLib.source_remove(entry.applyTimerId);
+                entry.applyTimerId = 0;
+            }
         };
+        return entry;
     };
 
     // =========================================================================================
-    // Sub-tab B: Uncapped Power & Thermals
+    // Sub-tab B: Performance (Power Mode + Confirmed Max Power + Advanced Tuning Drawer)
     // =========================================================================================
     const powerPane = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-pane', visible: false});
     panes.power = powerPane;
 
-    const uncapCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-uncap'});
-    const uncapTitle = new St.Label({text: 'Maximum Physical Power', style_class: 'ac-hw-card-title'});
-    const uncapSub = new St.Label({
-        text: 'Unlock CPU PL1/PL2 (MSR + MMIO), GPU limit, Perf & 100°C ceiling',
-        style_class: 'ac-hw-card-sub',
-    });
-    uncapSub.clutter_text.line_wrap = true;
-    uncapCard.add_child(uncapTitle);
-    uncapCard.add_child(uncapSub);
-    const uncapBtns = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
-    const uncapBtn = new St.Button({label: 'Unleash Max Watts', style_class: 'ac-hw-btn ac-hw-btn-fire', x_expand: true, can_focus: true});
-    uncapBtn.connect('clicked', () => runHwCmd(['uncap']));
-    const stockBtn = new St.Button({label: 'Reset Stock', style_class: 'ac-hw-btn', can_focus: true});
-    stockBtn.connect('clicked', () => runHwCmd(['stock']));
-    uncapBtns.add_child(uncapBtn);
-    uncapBtns.add_child(stockBtn);
-    uncapCard.add_child(uncapBtns);
-    powerPane.add_child(uncapCard);
-
+    // 1. Power Mode Card
     const profCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    const profHead = new St.BoxLayout({x_expand: true});
-    profHead.add_child(new St.Label({text: 'Thermal Profile', style_class: 'ac-hw-card-title', x_expand: true}));
-    const profCurLbl = new St.Label({text: '–', style_class: 'ac-hw-card-sub'});
-    profHead.add_child(profCurLbl);
+    const profHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+    profHead.add_child(new St.Label({text: 'Power Mode', style_class: 'ac-hw-card-title', x_expand: true}));
+    const profVal = new St.Label({text: '–', style_class: 'ac-hw-power-val'});
+    profHead.add_child(profVal);
     profCard.add_child(profHead);
     const profRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
+    const profBtns = new Map();
     profCard.add_child(profRow);
+    const powerSummaryLbl = new St.Label({text: 'CPU — · GPU —', style_class: 'ac-hw-card-sub'});
+    profCard.add_child(powerSummaryLbl);
     powerPane.add_child(profCard);
 
-    const makeWattRow = (title, field, presets) => {
-        const box = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-power-row'});
-        const top = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
-        const lbl = new St.Label({text: title, style_class: 'ac-hw-power-label', x_expand: true, y_align: ALIGN.CENTER});
-        const val = new St.Label({text: '–', style_class: 'ac-hw-power-val', y_align: ALIGN.CENTER});
-        const stepBox = new St.BoxLayout({style_class: 'ac-hw-pill-row', y_align: ALIGN.CENTER});
-        const minusBtn = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Decrease ${title}`});
-        const plusBtn = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: `Increase ${title}`});
-        stepBox.add_child(minusBtn);
-        stepBox.add_child(plusBtn);
-        top.add_child(lbl);
-        top.add_child(val);
-        top.add_child(stepBox);
-        box.add_child(top);
+    // 2. Full Power & Stock Reset Card (2-step confirmed Max Power so it never silently disables Guard!)
+    const uncapCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-uncap'});
+    const uncapHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+    const uncapTitle = new St.Label({text: 'Full Power Override', style_class: 'ac-hw-card-title', x_expand: true});
+    const uncapSub = new St.Label({text: 'Stock Limits', style_class: 'ac-hw-card-sub'});
+    uncapHead.add_child(uncapTitle);
+    uncapHead.add_child(uncapSub);
+    uncapCard.add_child(uncapHead);
 
-        const chipsRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
-        const presetButtons = new Map();
-        for (const w of presets) {
-            const b = new St.Button({label: `${w}W`, style_class: 'ac-hw-chip', toggle_mode: true, x_expand: true, can_focus: true});
-            b.connect('clicked', () => runHwCmd(['power', field, String(w)]));
-            chipsRow.add_child(b);
-            presetButtons.set(w, b);
+    const uncapRow = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
+    const uncapBtn = new St.Button({
+        label: 'Max Power',
+        style_class: 'ac-hw-btn ac-hw-btn-fire',
+        x_expand: true,
+        can_focus: true,
+    });
+    const stockBtn = new St.Button({
+        label: 'Restore Stock',
+        style_class: 'ac-hw-btn',
+        x_expand: true,
+        can_focus: true,
+    });
+    stockBtn.connect('clicked', () => {
+        uncapConfirmBox.visible = false;
+        sendCmd(['stock'], 'Restoring stock power limits…');
+    });
+    uncapRow.add_child(uncapBtn);
+    uncapRow.add_child(stockBtn);
+    uncapCard.add_child(uncapRow);
+
+    const uncapConfirmBox = new St.BoxLayout({orientation: VERT, style_class: 'ac-confirm-bar', visible: false});
+    const uncapConfirmText = new St.Label({
+        text: 'Unlocks 195W CPU / 175W GPU and disables Max Temp Guard.',
+        style_class: 'ac-opt-warn-note',
+    });
+    uncapConfirmText.clutter_text.line_wrap = true;
+    const uncapConfirmRow = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
+    const uncapGoBtn = new St.Button({
+        label: 'Confirm Max Power',
+        style_class: 'ac-hw-btn ac-hw-btn-fire',
+        x_expand: true,
+        can_focus: true,
+    });
+    const uncapCancelBtn = new St.Button({
+        label: 'Cancel',
+        style_class: 'ac-hw-btn',
+        can_focus: true,
+    });
+    uncapConfirmRow.add_child(uncapGoBtn);
+    uncapConfirmRow.add_child(uncapCancelBtn);
+    uncapConfirmBox.add_child(uncapConfirmText);
+    uncapConfirmBox.add_child(uncapConfirmRow);
+    uncapCard.add_child(uncapConfirmBox);
+
+    uncapBtn.connect('clicked', () => {
+        const cap = lastSnap?.power?.max_temp_c;
+        uncapConfirmText.text = cap
+            ? `Unlocks 195W CPU / 175W GPU and turns off your ${cap}°C Max Temp Guard.`
+            : 'Unlocks 195W CPU / 175W GPU power limits and Performance governor.';
+        uncapConfirmBox.visible = !uncapConfirmBox.visible;
+        scheduleFit?.();
+    });
+    uncapCancelBtn.connect('clicked', () => {
+        uncapConfirmBox.visible = false;
+        scheduleFit?.();
+    });
+    uncapGoBtn.connect('clicked', () => {
+        uncapConfirmBox.visible = false;
+        sendCmd(['uncap'], 'Unlocking maximum CPU & GPU power…');
+    });
+    powerPane.add_child(uncapCard);
+
+    // 3. Collapsed Advanced Power Tuning Drawer
+    const advPowerDrawer = makeDrawer('Advanced Power Tuning', {
+        summary: 'Watts · Governor · Sensors',
+        onToggle: () => scheduleFit?.(),
+    });
+
+    const pwrCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
+    const makeChipRow = (title, presets, onSelect, chipCls = '') => {
+        const wrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-power-row'});
+        const head = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+        head.add_child(new St.Label({text: title, style_class: 'ac-hw-power-label', x_expand: true}));
+        const val = new St.Label({text: '–', style_class: 'ac-hw-power-val'});
+        head.add_child(val);
+        wrap.add_child(head);
+        const row = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
+        const map = new Map();
+        for (const p of presets) {
+            const b = new St.Button({
+                label: p.label,
+                style_class: `ac-hw-chip ${chipCls}`.trim(),
+                toggle_mode: true,
+                x_expand: true,
+                can_focus: true,
+            });
+            b.connect('clicked', () => onSelect(p.val));
+            row.add_child(b);
+            map.set(p.val, b);
         }
-        const autoBtn = new St.Button({label: 'Auto', style_class: 'ac-hw-chip', toggle_mode: true, x_expand: true, can_focus: true});
-        autoBtn.connect('clicked', () => runHwCmd(['power', field, 'auto']));
-        chipsRow.add_child(autoBtn);
-        box.add_child(chipsRow);
-
-        const getBounds = () => {
-            const p = lastSnap?.power ?? {};
-            if (field === 'cpu_pl1_w')
-                return [p.cpu_pl1_w ?? 65, 15, p.cpu_pl_max_w ?? 195];
-            if (field === 'cpu_pl2_w')
-                return [p.cpu_pl2_w ?? 100, 15, p.cpu_pl_max_w ?? 195];
-            return [p.gpu_limit_w ?? 125, p.gpu_min_w ?? 25, p.gpu_max_w ?? 175];
-        };
-        minusBtn.connect('clicked', () => {
-            const [cur, lo] = getBounds();
-            runHwCmd(['power', field, String(Math.max(lo, cur - 10))]);
-        });
-        plusBtn.connect('clicked', () => {
-            const [cur, _lo, hi] = getBounds();
-            runHwCmd(['power', field, String(Math.min(hi, cur + 10))]);
-        });
-        return {box, val, minusBtn, plusBtn, presetButtons, autoBtn};
+        wrap.add_child(row);
+        return {wrap, val, map};
     };
 
+    const pl1Row = makeChipRow('CPU Sustained (PL1)', [
+        {val: 45, label: '45W'}, {val: 65, label: '65W'}, {val: 115, label: '115W'},
+        {val: 150, label: '150W'}, {val: 195, label: '195W'},
+    ], w => sendCmd(['power', 'cpu_pl1_w', `${w}`]));
+
+    const pl2Row = makeChipRow('CPU Burst (PL2)', [
+        {val: 90, label: '90W'}, {val: 115, label: '115W'}, {val: 150, label: '150W'}, {val: 195, label: '195W'},
+    ], w => sendCmd(['power', 'cpu_pl2_w', `${w}`]));
+
+    const gpuRow = makeChipRow('GPU Power Limit', [
+        {val: 80, label: '80W'}, {val: 115, label: '115W'}, {val: 150, label: '150W'}, {val: 175, label: '175W'},
+    ], w => sendCmd(['power', 'gpu_limit_w', `${w}`]), 'ac-hw-chip-cyan');
+
+    pwrCard.add_child(pl1Row.wrap);
+    pwrCard.add_child(pl2Row.wrap);
+    pwrCard.add_child(gpuRow.wrap);
+    advPowerDrawer.body.add_child(pwrCard);
+
+    // Governor, EPP, Turbo, Dynamic Boost, optional TCC
     const cpuCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    const cpuHead = new St.BoxLayout({x_expand: true});
-    cpuHead.add_child(new St.Label({text: 'CPU Power (MSR + MMIO)', style_class: 'ac-hw-card-title', x_expand: true}));
-    const cpuPwrSub = new St.Label({text: '–', style_class: 'ac-hw-card-sub'});
-    cpuHead.add_child(cpuPwrSub);
-    cpuCard.add_child(cpuHead);
-    const pl1Ctrl = makeWattRow('PL1 Sustained', 'cpu_pl1_w', [45, 85, 125, 165, 195]);
-    const pl2Ctrl = makeWattRow('PL2 Turbo Burst', 'cpu_pl2_w', [65, 115, 155, 195]);
-    cpuCard.add_child(pl1Ctrl.box);
-    cpuCard.add_child(pl2Ctrl.box);
-    powerPane.add_child(cpuCard);
+    const govRow = makeChipRow('CPU Governor', [
+        {val: 'powersave', label: 'Balanced'}, {val: 'performance', label: 'Performance'},
+    ], g => sendCmd(['power', 'cpu_governor', g]), 'ac-hw-chip-cyan');
 
-    const gpuCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    const gpuHead = new St.BoxLayout({x_expand: true});
-    const gpuTitle = new St.Label({text: 'GPU Power', style_class: 'ac-hw-card-title', x_expand: true});
-    const gpuSub = new St.Label({text: '–', style_class: 'ac-hw-card-sub'});
-    gpuHead.add_child(gpuTitle);
-    gpuHead.add_child(gpuSub);
-    gpuCard.add_child(gpuHead);
-    const gpuLimitCtrl = makeWattRow('GPU Limit', 'gpu_limit_w', [80, 125, 150, 175]);
-    gpuCard.add_child(gpuLimitCtrl.box);
-    const gpuLockedLbl = new St.Label({text: '', style_class: 'ac-hw-card-sub', visible: false});
-    gpuLockedLbl.clutter_text.line_wrap = true;
-    gpuCard.add_child(gpuLockedLbl);
-    powerPane.add_child(gpuCard);
+    const eppRow = makeChipRow('Energy Bias (EPP)', [
+        {val: 'power', label: 'Battery'}, {val: 'balance_performance', label: 'Balanced'}, {val: 'performance', label: 'Max Speed'},
+    ], e => sendCmd(['power', 'cpu_epp', e]), 'ac-hw-chip-cyan');
 
-    const tuneCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    tuneCard.add_child(new St.Label({text: 'CPU Tuning & Thermal Ceiling', style_class: 'ac-hw-card-title'}));
-    const govWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-power-row'});
-    govWrap.add_child(new St.Label({text: 'Governor', style_class: 'ac-hw-power-label'}));
-    const govRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
-    govWrap.add_child(govRow);
-    tuneCard.add_child(govWrap);
+    const toggleRow = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
+    const turboBtn = new St.Button({label: 'Turbo Boost: ON', style_class: 'ac-hw-chip ac-hw-chip-cyan', toggle_mode: true, x_expand: true, can_focus: true});
+    turboBtn.connect('clicked', () => {
+        const cur = lastSnap?.power?.turbo_enabled ?? true;
+        sendCmd(['power', 'turbo_enabled', cur ? 'off' : 'on']);
+    });
+    const hwpBtn = new St.Button({label: 'Dynamic Boost: OFF', style_class: 'ac-hw-chip ac-hw-chip-cyan', toggle_mode: true, x_expand: true, can_focus: true});
+    hwpBtn.connect('clicked', () => {
+        const cur = lastSnap?.power?.hwp_dynamic_boost ?? false;
+        sendCmd(['power', 'hwp_dynamic_boost', cur ? 'off' : 'on']);
+    });
+    toggleRow.add_child(turboBtn);
+    toggleRow.add_child(hwpBtn);
 
-    const eppWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-power-row'});
-    eppWrap.add_child(new St.Label({text: 'Energy Preference (EPP)', style_class: 'ac-hw-power-label'}));
-    const eppRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
-    eppWrap.add_child(eppRow);
-    tuneCard.add_child(eppWrap);
+    const tccRow = makeChipRow('BIOS TCC Ceiling', [
+        {val: 0, label: '100°C'}, {val: 5, label: '95°C'}, {val: 10, label: '90°C'}, {val: 15, label: '85°C'},
+    ], off => sendCmd(['power', 'tcc_offset_c', `${off}`]));
 
-    const togRow = new St.BoxLayout({style_class: 'ac-hw-power-row', x_expand: true});
-    const togBtns = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
-    const turboBtn = new St.Button({label: 'Turbo: ON', style_class: 'ac-hw-chip ac-hw-chip-cyan', toggle_mode: true, x_expand: true, can_focus: true});
-    turboBtn.connect('clicked', () => runHwCmd(['power', 'turbo_enabled', (lastSnap?.power?.turbo_enabled ?? true) ? 'false' : 'true']));
-    const hwpBtn = new St.Button({label: 'HWP Boost: OFF', style_class: 'ac-hw-chip ac-hw-chip-cyan', toggle_mode: true, x_expand: true, can_focus: true});
-    hwpBtn.connect('clicked', () => runHwCmd(['power', 'hwp_dynamic_boost', (lastSnap?.power?.hwp_dynamic_boost ?? false) ? 'false' : 'true']));
-    togBtns.add_child(turboBtn);
-    togBtns.add_child(hwpBtn);
-    togRow.add_child(togBtns);
-    tuneCard.add_child(togRow);
+    cpuCard.add_child(govRow.wrap);
+    cpuCard.add_child(eppRow.wrap);
+    cpuCard.add_child(toggleRow);
+    cpuCard.add_child(tccRow.wrap);
+    advPowerDrawer.body.add_child(cpuCard);
 
-    const tccWrap = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-power-row'});
-    const tccHead = new St.BoxLayout({x_expand: true});
-    tccHead.add_child(new St.Label({text: 'TCC Throttle Ceiling', style_class: 'ac-hw-power-label', x_expand: true}));
-    const tccVal = new St.Label({text: '100°C', style_class: 'ac-hw-power-val'});
-    tccHead.add_child(tccVal);
-    tccWrap.add_child(tccHead);
-    const tccRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
-    const tccBtns = new Map();
-    for (const [offset, label] of [[15, '85°C'], [10, '90°C'], [5, '95°C'], [0, '100°C']]) {
-        const b = new St.Button({label, style_class: 'ac-hw-chip', toggle_mode: true, x_expand: true, can_focus: true});
-        b.connect('clicked', () => runHwCmd(['power', 'tcc_offset_c', String(offset)]));
-        tccRow.add_child(b);
-        tccBtns.set(offset, b);
-    }
-    tccWrap.add_child(tccRow);
-    tuneCard.add_child(tccWrap);
-    powerPane.add_child(tuneCard);
-
+    // In-place Board Sensors (fixed pool of 4 chips — ZERO destroy_all_children!)
     const sensorCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    sensorCard.add_child(new St.Label({text: 'Board & Storage Sensors', style_class: 'ac-hw-card-title'}));
+    sensorCard.add_child(new St.Label({text: 'Board Sensors', style_class: 'ac-hw-card-title'}));
     const sensorBox = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
+    const sensorEmptyLbl = new St.Label({text: 'No extra board sensors', style_class: 'ac-hw-card-sub', visible: false});
+    sensorBox.add_child(sensorEmptyLbl);
+    const sensorPool = [];
+    for (let i = 0; i < 4; i++) {
+        const chip = new St.Label({
+            text: '',
+            style_class: 'ac-hw-sensor-chip',
+            x_expand: true,
+            x_align: ALIGN.CENTER,
+            visible: false,
+        });
+        sensorPool.push(chip);
+        sensorBox.add_child(chip);
+    }
     sensorCard.add_child(sensorBox);
-    powerPane.add_child(sensorCard);
+    advPowerDrawer.body.add_child(sensorCard);
+
+    powerPane.add_child(advPowerDrawer.box);
     actor.add_child(powerPane);
 
     // =========================================================================================
-    // Sub-tab C: AlienFX RGB Lights (Per-Key Darfon Keyboard + AW-ELC Chassis)
+    // Sub-tab C: AlienFX Lighting (Clean Color + Brightness + Effects & Zones Drawer)
     // =========================================================================================
     const lightsPane = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-pane', visible: false});
     panes.lights = lightsPane;
 
-    const lightsMaster = new St.BoxLayout({style_class: 'ac-hw-btn-row', x_expand: true});
-    const stealthBtn = new St.Button({label: 'Stealth Off', style_class: 'ac-hw-btn', x_expand: true, can_focus: true});
-    stealthBtn.connect('clicked', () => runHwCmd(['light', 'off']));
-    const lightsOnBtn = new St.Button({label: 'Lights On', style_class: 'ac-hw-btn ac-hw-btn-rgb', x_expand: true, can_focus: true});
-    lightsOnBtn.connect('clicked', () => runHwCmd(['light', 'on']));
-    lightsMaster.add_child(stealthBtn);
-    lightsMaster.add_child(lightsOnBtn);
-    lightsPane.add_child(lightsMaster);
-
+    // 1. Primary Lighting Card (On/Off + 8 Color Swatches + Brightness)
     const colorCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    const colorHead = new St.BoxLayout({x_expand: true});
-    colorHead.add_child(new St.Label({text: 'AlienFX Color', style_class: 'ac-hw-card-title', x_expand: true}));
-    const colorCurLbl = new St.Label({text: '#00D4FF', style_class: 'ac-hw-card-sub'});
+    const colorHead = new St.BoxLayout({x_expand: true, y_align: ALIGN.CENTER});
+    colorHead.add_child(new St.Label({text: 'AlienFX Lighting', style_class: 'ac-hw-card-title', x_expand: true, y_align: ALIGN.CENTER}));
+    const colorCurLbl = new St.Label({text: '#00D4FF', style_class: 'ac-hw-card-sub', y_align: ALIGN.CENTER});
+    const powerLightBtn = new St.Button({
+        label: 'On',
+        style_class: 'ac-hw-chip ac-hw-chip-cyan',
+        toggle_mode: true,
+        can_focus: true,
+        y_align: ALIGN.CENTER,
+    });
+    powerLightBtn.connect('clicked', () => {
+        const isStealth = Boolean(lastSnap?.lights?.stealth_off ?? lastSnap?.lights?.stealth);
+        sendCmd(['light', isStealth ? 'on' : 'off']);
+    });
     colorHead.add_child(colorCurLbl);
+    colorHead.add_child(powerLightBtn);
     colorCard.add_child(colorHead);
 
     const swatchBtns = new Map();
-    for (const row of LIGHT_PRESETS) {
-        const sRow = new St.BoxLayout({style_class: 'ac-hw-swatch-row', x_expand: true});
-        for (const preset of row) {
-            const btn = new St.Button({
-                style_class: 'ac-hw-swatch',
-                toggle_mode: true,
-                x_expand: true,
-                can_focus: true,
-                accessible_name: `Light color ${preset.name}`,
-            });
+    for (const rowDef of LIGHT_PRESETS) {
+        const row = new St.BoxLayout({style_class: 'ac-hw-swatch-row', x_expand: true});
+        for (const sw of rowDef) {
+            const btn = new St.Button({style_class: 'ac-hw-swatch', toggle_mode: true, x_expand: true, can_focus: true});
             const inner = new St.BoxLayout({style_class: 'ac-hw-swatch-inner', x_align: ALIGN.CENTER, y_align: ALIGN.CENTER});
-            const dot = new St.Widget({style_class: 'ac-hw-swatch-dot', y_align: ALIGN.CENTER});
-            dot.set_style(`background-color: #${preset.hex};`);
+            const dot = new St.Widget({
+                style_class: 'ac-hw-swatch-dot',
+                style: `background-color: #${sw.hex};`,
+                y_align: ALIGN.CENTER,
+            });
             inner.add_child(dot);
-            inner.add_child(new St.Label({text: preset.name, y_align: ALIGN.CENTER}));
+            inner.add_child(new St.Label({text: sw.name, y_align: ALIGN.CENTER}));
             btn.set_child(inner);
-            btn.connect('clicked', () => runHwCmd(['light', 'color', preset.hex]));
-            sRow.add_child(btn);
-            swatchBtns.set(preset.hex, btn);
+            btn.connect('clicked', () => sendCmd(['light', 'set', sw.hex]));
+            row.add_child(btn);
+            swatchBtns.set(sw.hex, btn);
         }
-        colorCard.add_child(sRow);
+        colorCard.add_child(row);
     }
-    lightsPane.add_child(colorCard);
 
-    // Brightness + Zones card
-    const brightCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    const bHead = new St.BoxLayout({x_expand: true});
-    bHead.add_child(new St.Label({text: 'Brightness & Zones', style_class: 'ac-hw-card-title', x_expand: true}));
-    const brightLbl = new St.Label({text: '80%', style_class: 'ac-hw-card-sub'});
-    bHead.add_child(brightLbl);
-    brightCard.add_child(bHead);
+    // Brightness slider inside primary Lighting card
+    const brightHead = new St.BoxLayout({style_class: 'ac-hw-power-row', x_expand: true, y_align: ALIGN.CENTER});
+    brightHead.add_child(new St.Label({text: 'Brightness', style_class: 'ac-hw-power-label', x_expand: true}));
+    const brightLbl = new St.Label({text: '80%', style_class: 'ac-hw-power-val'});
+    brightHead.add_child(brightLbl);
+    colorCard.add_child(brightHead);
 
-    const bRow = new St.BoxLayout({style_class: 'ac-hw-slider-row', x_expand: true, y_align: ALIGN.CENTER});
-    const bMinus = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: 'Decrease Light Brightness'});
-    const bPlus = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true, accessible_name: 'Increase Light Brightness'});
+    let localBright = 80;
+    const brightRow = new St.BoxLayout({style_class: 'ac-hw-slider-row', x_expand: true, y_align: ALIGN.CENTER});
+    const bMinus = new St.Button({label: '−', style_class: 'ac-hw-step-btn', can_focus: true});
+    const bPlus = new St.Button({label: '+', style_class: 'ac-hw-step-btn', can_focus: true});
     const brightBar = new HwDragBar({
         interactive: true,
         palette: 'rgb',
-        onPreview: frac => {
-            brightLbl.text = `${Math.round(frac * 100)}%`;
+        onPreview: f => {
+            localBright = Math.round(f * 100);
+            brightLbl.text = `${localBright}%`;
         },
-        onCommit: frac => runHwCmd(['light', 'brightness', String(clamp(Math.round(frac * 100), 0, 100))]),
+        onCommit: f => {
+            localBright = Math.round(f * 100);
+            sendCmd(['light', 'brightness', `${localBright}`]);
+        },
     });
-    bMinus.connect('clicked', () => {
-        const cur = lastSnap?.lights?.brightness ?? 80;
-        runHwCmd(['light', 'brightness', String(clamp(cur - 10, 0, 100))]);
+    const stepBright = d => {
+        localBright = clamp(localBright + d, 0, 100);
+        brightLbl.text = `${localBright}%`;
+        brightBar.setValues(localBright / 100, null, 'rgb');
+        sendCmd(['light', 'brightness', `${localBright}`]);
+    };
+    bMinus.connect('clicked', () => stepBright(-10));
+    bPlus.connect('clicked', () => stepBright(10));
+    brightRow.add_child(bMinus);
+    brightRow.add_child(brightBar);
+    brightRow.add_child(bPlus);
+    colorCard.add_child(brightRow);
+    lightsPane.add_child(colorCard);
+
+    // 2. Collapsed Effects & Zones Drawer
+    const fxDrawer = makeDrawer('Effects & Zones', {
+        summary: 'Static · Zones',
+        onToggle: () => scheduleFit?.(),
     });
-    bPlus.connect('clicked', () => {
-        const cur = lastSnap?.lights?.brightness ?? 80;
-        runHwCmd(['light', 'brightness', String(clamp(cur + 10, 0, 100))]);
-    });
-    bRow.add_child(bMinus);
-    bRow.add_child(brightBar);
-    bRow.add_child(bPlus);
-    brightCard.add_child(bRow);
+    const fxCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
 
     const zoneRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
-    const makeZoneBtn = (zoneKey, label) => {
-        const b = new St.Button({
-            label,
-            style_class: 'ac-hw-chip ac-hw-chip-rgb',
-            toggle_mode: true,
-            x_expand: true,
-            can_focus: true,
-            accessible_name: `Light zone ${label}`,
-        });
+    const makeZoneBtn = (label, key) => {
+        const b = new St.Button({label, style_class: 'ac-hw-chip ac-hw-chip-cyan', toggle_mode: true, x_expand: true, can_focus: true});
         b.connect('clicked', () => {
             const l = lastSnap?.lights ?? {};
-            const cur = zoneKey === 'keyboard' ? l.keyboard_on
-                : zoneKey === 'chassis' ? l.chassis_on : (l.power_button_on ?? l.power_btn_on);
-            runHwCmd(['light', 'zone', zoneKey, cur ? 'off' : 'on']);
+            const cur = key === 'keyboard' ? l.keyboard_on : key === 'chassis' ? l.chassis_on : (l.power_button_on ?? l.power_btn_on);
+            sendCmd(['light', 'zone', key, cur ? 'off' : 'on']);
         });
         return b;
     };
-    const zKbdBtn = makeZoneBtn('keyboard', 'Keyboard');
-    const zChassisBtn = makeZoneBtn('chassis', 'Chassis');
-    const zPowerBtn = makeZoneBtn('power', 'Power Btn');
+    const zKbdBtn = makeZoneBtn('Keyboard', 'keyboard');
+    const zChassisBtn = makeZoneBtn('Chassis', 'chassis');
+    const zPowerBtn = makeZoneBtn('Power Btn', 'power');
     zoneRow.add_child(zKbdBtn);
     zoneRow.add_child(zChassisBtn);
     zoneRow.add_child(zPowerBtn);
-    brightCard.add_child(zoneRow);
-    lightsPane.add_child(brightCard);
-
-    // Effects card
-    const fxCard = new St.BoxLayout({orientation: VERT, style_class: 'ac-hw-card'});
-    const fxHead = new St.BoxLayout({x_expand: true});
-    fxHead.add_child(new St.Label({text: 'Hardware Effect', style_class: 'ac-hw-card-title', x_expand: true}));
-    const fxCtrlLbl = new St.Label({text: 'Darfon APIv5 + AW-ELC', style_class: 'ac-hw-card-sub'});
-    fxHead.add_child(fxCtrlLbl);
-    fxCard.add_child(fxHead);
+    fxCard.add_child(zoneRow);
 
     const fxRow1 = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
     const fxRow2 = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true});
     const fxBtns = new Map();
-    LIGHT_MODES.forEach((m, i) => {
+    LIGHT_MODES.forEach((m, idx) => {
         const b = new St.Button({
             label: m.label,
-            style_class: 'ac-hw-chip ac-hw-chip-rgb',
+            style_class: 'ac-hw-chip ac-hw-chip-cyan',
             toggle_mode: true,
             x_expand: true,
             can_focus: true,
-            accessible_name: `Light mode ${m.label}`,
         });
-        b.connect('clicked', () => runHwCmd(['light', 'mode', m.key]));
-        (i < 3 ? fxRow1 : fxRow2).add_child(b);
+        b.connect('clicked', () => sendCmd(['light', 'mode', m.key]));
+        (idx < 3 ? fxRow1 : fxRow2).add_child(b);
         fxBtns.set(m.key, b);
     });
     fxCard.add_child(fxRow1);
     fxCard.add_child(fxRow2);
 
-    const speedRow = new St.BoxLayout({style_class: 'ac-hw-power-row', x_expand: true});
-    const speedHead = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true, y_align: ALIGN.CENTER});
-    speedHead.add_child(new St.Label({text: 'Effect Speed', style_class: 'ac-hw-power-label', x_expand: true, y_align: ALIGN.CENTER}));
+    const speedRow = new St.BoxLayout({style_class: 'ac-hw-pill-row', x_expand: true, visible: false});
     const speedBtns = new Map();
-    for (const [val, lbl] of [[25, 'Slow'], [55, 'Med'], [85, 'Fast']]) {
-        const b = new St.Button({label: lbl, style_class: 'ac-hw-chip ac-hw-chip-rgb', toggle_mode: true, can_focus: true});
-        b.connect('clicked', () => runHwCmd(['light', 'speed', String(val)]));
-        speedHead.add_child(b);
-        speedBtns.set(val, b);
+    for (const sp of [{label: 'Slow', val: 25}, {label: 'Medium', val: 55}, {label: 'Fast', val: 90}]) {
+        const b = new St.Button({label: sp.label, style_class: 'ac-hw-chip ac-hw-chip-cyan', toggle_mode: true, x_expand: true, can_focus: true});
+        b.connect('clicked', () => sendCmd(['light', 'speed', `${sp.val}`]));
+        speedRow.add_child(b);
+        speedBtns.set(sp.val, b);
     }
-    speedRow.add_child(speedHead);
     fxCard.add_child(speedRow);
-    lightsPane.add_child(fxCard);
+
+    const fxCtrlLbl = new St.Label({text: '', style_class: 'ac-hw-card-sub'});
+    fxCard.add_child(fxCtrlLbl);
+    fxDrawer.body.add_child(fxCard);
+    lightsPane.add_child(fxDrawer.box);
     actor.add_child(lightsPane);
 
     // =========================================================================================
-    // Snapshot Updater (In-Place, Zero Flicker)
+    // Snapshot Applier (in-place updates, zero flicker!)
     // =========================================================================================
-
-    const syncWattRow = (ctrl, liveW, cfgW, readOnly, mmioW) => {
-        if (Number.isFinite(liveW)) {
-            const mmioNote = Number.isFinite(mmioW) && mmioW !== liveW ? ` (MMIO ${mmioW}W)` : '';
-            ctrl.val.text = `${liveW}W${mmioNote}`;
-        } else {
-            ctrl.val.text = '–';
-        }
-        ctrl.minusBtn.reactive = !readOnly;
-        ctrl.plusBtn.reactive = !readOnly;
-        ctrl.autoBtn.reactive = !readOnly;
-        ctrl.autoBtn.checked = cfgW === null || cfgW === undefined;
-        for (const [w, b] of ctrl.presetButtons) {
-            b.reactive = !readOnly;
-            b.checked = cfgW === w;
-        }
-    };
-
-    const updateSnapshot = snap => {
-        if (!snap || typeof snap !== 'object')
+    const updateSnapshot = (snap, _streamActive, _lastErr) => {
+        if (destroyed || !snap)
             return;
         lastSnap = snap;
-        const readOnly = Boolean(snap.read_only || !snap.daemon_connected);
-
-        // Top thermal strip
-        cpuPill.vLbl.text = fmtTemp(snap.cpu_temp_c);
-        cpuPill.sLbl.text = fmtWatts(snap.power?.cpu_watts_live) || (snap.power?.cpu_pl1_w ? `PL1 ${snap.power.cpu_pl1_w}W` : '');
-        gpuPill.vLbl.text = fmtTemp(snap.gpu_temp_c);
-        gpuPill.sLbl.text = fmtWatts(snap.power?.gpu_watts_live);
-
-        // Notice banner (conflicts / read-only / outdated daemon with 1-click pkexec popup)
         const pwr = snap.power ?? {};
-        const fans = Array.isArray(snap.fans) ? snap.fans : [];
-        const conflicts = Array.isArray(snap.conflicts) ? snap.conflicts : [];
+        const fans = snap.fans ?? [];
+        const readOnly = Boolean(snap.read_only) || !snap.daemon_connected;
         const daemonOutdated = !readOnly && versionLt(snap.version, MIN_DAEMON_VERSION);
-        if (conflicts.length > 0) {
+
+        // Top CPU / GPU thermal strip
+        cpuPill.val.text = fmtTemp(snap.cpu_temp_c);
+        cpuPill.sub.text = fmtWatts(pwr.cpu_watts_live);
+        gpuPill.val.text = fmtTemp(snap.gpu_temp_c ?? pwr.gpu_temp_c);
+        gpuPill.sub.text = fmtWatts(pwr.gpu_watts_live);
+
+        // Daemon / Safe-Mode / Conflict / Thermal-Guard / Persist-Error Notice Banner
+        if ((snap.conflicts?.length ?? 0) > 0) {
             noticeBox.visible = true;
-            noticeTitle.text = 'AWCC daemon conflict detected';
-            noticeText.text = conflicts[0];
+            noticeTitle.text = `Conflict: ${snap.conflicts.join(', ')}`;
+            noticeText.text = 'Another thermal daemon is fighting for fan control. Run sudo ./install.sh --daemon.';
+            noticeActionBtn.visible = Boolean(installDaemon);
+            if (!daemonUpgrading)
+                noticeActionBtn.label = 'Fix & Install Daemon (Password)';
+        } else if (snap.faults?.safe_mode) {
+            noticeBox.visible = true;
+            noticeTitle.text = 'Safe Mode Active (Read-Only)';
+            noticeText.text = snap.faults.safe_mode;
             noticeActionBtn.visible = false;
         } else if (readOnly) {
             noticeBox.visible = true;
-            noticeTitle.text = 'Hardware daemon stopped (read-only)';
-            noticeText.text = 'Click below to start ai-controld with a password prompt.';
+            noticeTitle.text = 'Read-Only Telemetry Mode';
+            noticeText.text = 'Install ai-controld once to unlock instant fans, Max Temp Guard, power limits & AlienFX.';
             noticeActionBtn.visible = Boolean(installDaemon);
             if (!daemonUpgrading)
-                noticeActionBtn.label = 'Start Daemon (Password)';
+                noticeActionBtn.label = 'Install Daemon (Password)';
         } else if (daemonOutdated) {
             noticeBox.visible = true;
             noticeTitle.text = `Daemon update ready (v${snap.version || '1.0.0'} → v${MIN_DAEMON_VERSION})`;
-            noticeText.text = 'Unlocks 35°C / 40°C Ice Guard & full x17 R2 fan overdrive (zero reboot).';
+            noticeText.text = 'Adds boot-safe Thermal Guard floors, instant lock-free IPC & 3-tier sensor caching.';
             noticeActionBtn.visible = Boolean(installDaemon);
             if (!daemonUpgrading)
                 noticeActionBtn.label = 'Upgrade Daemon (Password)';
+        } else if (snap.faults?.fan_stall) {
+            noticeBox.visible = true;
+            noticeTitle.text = 'Hardware Fan Warning (0 RPM Detected)';
+            noticeText.text = snap.faults.fan_stall;
+            noticeActionBtn.visible = false;
+        } else if (snap.faults?.thermal_guard) {
+            noticeBox.visible = true;
+            noticeTitle.text = 'Thermal Guard Safety Notice';
+            noticeText.text = snap.faults.thermal_guard;
+            noticeActionBtn.visible = false;
+        } else if (snap.persist_error) {
+            noticeBox.visible = true;
+            noticeTitle.text = 'Config Warning';
+            noticeText.text = snap.persist_error;
+            noticeActionBtn.visible = false;
         } else {
             noticeBox.visible = false;
             noticeActionBtn.visible = false;
         }
 
-        // Thermal Guard card sync
+        // Max Temp Guard card sync (boot-safe 60°C–80°C)
         const nowMs = Date.now();
         const cap = nowMs < pendingTempCapUntilMs && pendingTempCap !== undefined
             ? pendingTempCap
@@ -1181,20 +1245,41 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
                 guardBadge.text = `≤ ${cap}°C Armed`;
                 guardBadge.style_class = 'ac-hw-guard-badge ac-hw-guard-badge-ok';
             }
-            guardNoteLbl.text = pwr.thermal_guard_note || `Monitoring CPU/GPU <= ${cap}°C via RAPL, Turbo & Fans`;
+            guardNoteLbl.text = pwr.thermal_guard_note || `Monitoring CPU/GPU <= ${cap}°C (safe >=30W floor)`;
         } else {
             guardCard.remove_style_class_name('ac-hw-guard-clamping');
             guardBadge.text = 'Off';
             guardBadge.style_class = 'ac-hw-guard-badge';
-            guardNoteLbl.text = 'Select 35°C–70°C to enforce a hard ceiling via P-State, RAPL & Max Fans';
+            guardNoteLbl.text = pwr.thermal_guard_note || 'Select 60°C–80°C for safe cooling (disarms on reboot · >=30W floor)';
         }
 
-        // Fans sub-tab
+        // Cooling Summary + Quick Controls (surface stalled 0 RPM fans explicitly!)
+        const cpuFans = fans.filter(f => f.role === 'cpu').map(f => f.rpm);
+        const gpuFans = fans.filter(f => f.role === 'gpu').map(f => f.rpm);
+        const fmtRoleRpm = rpms => {
+            if (rpms.length === 0)
+                return '–';
+            const maxR = Math.max(...rpms);
+            const hasZero = rpms.some(r => r === 0);
+            if (hasZero && maxR >= 1500)
+                return `0 / ${maxR.toLocaleString()}!`;
+            return maxR.toLocaleString();
+        };
+        fanSummaryVal.text = fans.length > 0
+            ? `CPU ${fmtRoleRpm(cpuFans)} · GPU ${fmtRoleRpm(gpuFans)} RPM`
+            : 'No fans detected';
+        guardOverrideNote.visible = Boolean(pwr.thermal_guard_active);
+
         allAutoBtn.reactive = !readOnly;
         allMaxBtn.reactive = !readOnly;
         allMaxBtn.label = pwr.gmode_active
-            ? 'G-MODE MAX ACTIVE'
+            ? 'MAX Active (G-Mode)'
             : (pwr.gmode_ready ? 'All MAX (G-Mode)' : 'All MAX (100%)');
+
+        const manualCnt = fans.filter(f => f.mode !== 'auto').length;
+        fansDrawer.setSummary(manualCnt > 0 ? `${fans.length} fans · ${manualCnt} manual` : `${fans.length} fans · Auto`);
+
+        // Individual fan cards (created once per hardware topology)
         const sig = fans.map(f => f.index).join(',');
         if (sig !== fanSig) {
             fanSig = sig;
@@ -1213,231 +1298,187 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
             }
             scheduleFit?.();
         }
+
         for (const f of fans) {
             const entry = fanCards.get(f.index);
             if (!entry)
                 continue;
-            entry.lastFan = f;
+            const liveMode = f.mode || 'auto';
+            entry.mode = liveMode;
+            const usePending = entry.pendingMode !== null && nowMs < entry.pendingUntilMs && entry.pendingMode !== liveMode;
+            if (!usePending)
+                entry.pendingMode = null;
+            const effMode = usePending ? entry.pendingMode : liveMode;
+
+            entry.observedMax = Math.max(f.observed_max_rpm || 0, f.hw_max_rpm || 0, 3000);
             entry.nameLbl.text = f.label;
             entry.rpmLbl.text = `${f.rpm} RPM`;
-            entry.metaLbl.text = `${f.boost_pct}% (${f.boost_raw})`;
+            entry.metaLbl.text = `Peak ${entry.observedMax} RPM · ${f.boost_pct}%`;
 
-            const isPending = nowMs < entry.pendingUntilMs && entry.pendingMode !== null;
-            const uiMode = isPending ? entry.pendingMode : f.mode;
-            if (!isPending)
-                entry.pendingMode = null;
-
-            for (const [mKey, btn] of entry.modeBtns) {
-                btn.checked = uiMode === mKey;
-                btn.reactive = !readOnly;
-            }
-            const peak = fanPeakMax(f);
-            const liveFrac = clamp(f.rpm / peak, 0, 1);
-            if (uiMode === 'boost' || uiMode === 'rpm') {
-                entry.slimBar.visible = false;
-                entry.ctrlWrap.visible = true;
-                entry.minusBtn.reactive = !readOnly;
-                entry.plusBtn.reactive = !readOnly;
-                entry.applyBtn.reactive = !readOnly;
-                entry.dragBar.setDisabled(readOnly);
-                if (uiMode === 'boost') {
-                    const rawVal = isPending ? (entry.draftBoostRaw ?? f.target_boost_raw ?? f.boost_raw) : (f.target_boost_raw ?? f.boost_raw);
-                    if (!isPending && !entry.dragBar.isDragging)
-                        entry.draftBoostRaw = rawVal;
-                    const frac = clamp(rawVal / 255, 0, 1);
-                    if (!entry.dragBar.isDragging) {
-                        entry.dragBar.setValues(frac, null, 'cyan');
-                        entry.targetLbl.text = `Boost ${Math.round(frac * 100)}% (${rawVal}/255)`;
-                    }
-                    entry.flagChip.visible = false;
-                } else {
-                    const maxRpm = peak + 400;
-                    const tgtRpm = isPending ? (entry.draftTargetRpm ?? f.target_rpm ?? f.rpm) : (f.target_rpm || 0);
-                    if (!isPending && !entry.dragBar.isDragging)
-                        entry.draftTargetRpm = tgtRpm;
-                    if (!entry.dragBar.isDragging) {
-                        entry.dragBar.setValues(clamp(tgtRpm / maxRpm, 0, 1), clamp(f.rpm / maxRpm, 0, 1), 'cyan');
-                        entry.targetLbl.text = `Target ${tgtRpm} RPM (max ~${peak})`;
-                    }
-                    if (f.ec_floor_active) {
-                        entry.flagChip.text = 'EC floor';
-                        entry.flagChip.visible = true;
-                    } else if (f.at_physical_max) {
-                        entry.flagChip.text = 'Phys max';
-                        entry.flagChip.visible = true;
-                    } else {
-                        entry.flagChip.visible = false;
-                    }
-                }
+            if (f.ec_floor_active) {
+                entry.flagChip.text = 'EC Floor';
+                entry.flagChip.visible = true;
+            } else if (f.at_physical_max) {
+                entry.flagChip.text = 'Max RPM';
+                entry.flagChip.visible = true;
             } else {
-                entry.ctrlWrap.visible = false;
-                entry.slimBar.visible = true;
-                entry.slimBar.setValues(liveFrac, null, uiMode === 'max' ? 'fire' : 'muted');
+                entry.flagChip.visible = false;
             }
+
+            for (const [mk, mb] of entry.modeBtns) {
+                mb.checked = mk === effMode;
+                mb.reactive = !readOnly;
+            }
+
+            const rpmFrac = clamp(f.rpm / Math.max(entry.observedMax, 1), 0, 1);
+            const showCtrl = effMode === 'boost' || effMode === 'rpm';
+            entry.ctrlWrap.visible = showCtrl;
+            entry.slimBar.visible = !showCtrl;
+            if (!showCtrl) {
+                entry.slimBar.setValues(rpmFrac, null, effMode === 'max' ? 'fire' : 'muted');
+            } else if (!entry.dragBar.isDragging) {
+                if (effMode === 'boost') {
+                    entry.targetBoostPct = f.boost_pct;
+                    entry.targetLbl.text = `Target ${f.boost_pct}%`;
+                    entry.dragBar.setValues(f.boost_pct / 100, rpmFrac, 'cyan');
+                } else {
+                    const ceiling = Math.max(entry.observedMax, f.target_rpm || 3500, 5500);
+                    entry.targetRpm = f.target_rpm || 3500;
+                    entry.targetLbl.text = `Target ${entry.targetRpm} RPM`;
+                    entry.dragBar.setValues(entry.targetRpm / ceiling, rpmFrac, 'cyan');
+                }
+            }
+            entry.dragBar.setDisabled(readOnly);
+            entry.minusBtn.reactive = !readOnly;
+            entry.plusBtn.reactive = !readOnly;
+            entry.applyBtn.reactive = !readOnly;
         }
 
-        // Power sub-tab
-        const p = snap.power ?? {};
-        const cfgP = snap.config?.power ?? {};
-        if (p.uncapped) {
-            uncapCard.add_style_class_name('ac-hw-uncapped-on');
-            uncapTitle.text = 'UNCAPPED · Max Watts Active';
-            uncapBtn.label = 'Re-apply Max Watts';
-        } else {
-            uncapCard.remove_style_class_name('ac-hw-uncapped-on');
-            uncapTitle.text = 'Maximum Physical Power';
-            uncapBtn.label = `Unleash Max Watts (${p.cpu_pl_max_w ?? 195}W)`;
-        }
-        uncapBtn.reactive = !readOnly;
-        stockBtn.reactive = !readOnly;
-
-        const choices = Array.isArray(p.profile_choices) ? p.profile_choices : [];
+        // Performance sub-tab
+        const p = pwr;
+        const choices = (p.profile_choices ?? ['quiet', 'balanced', 'performance'])
+            .filter(c => c !== 'custom');
         const pSig = choices.join(',');
         if (pSig !== profileSig) {
             profileSig = pSig;
-            profileBtns.clear();
+            profBtns.clear();
             profRow.destroy_all_children();
             for (const c of choices) {
                 const b = new St.Button({
-                    label: PROFILE_LABELS[c] ?? c,
-                    style_class: 'ac-hw-chip',
+                    label: PROFILE_LABELS[c] || c,
+                    style_class: 'ac-hw-chip ac-hw-chip-cyan',
                     toggle_mode: true,
                     x_expand: true,
                     can_focus: true,
-                    accessible_name: `Profile ${c}`,
                 });
-                b.connect('clicked', () => runHwCmd(['profile', c]));
+                b.connect('clicked', () => sendCmd(['profile', c], `Power mode → ${PROFILE_LABELS[c] || c}`));
                 profRow.add_child(b);
-                profileBtns.set(c, b);
+                profBtns.set(c, b);
             }
         }
-        profCurLbl.text = p.profile ?? '–';
-        for (const [k, b] of profileBtns) {
-            b.checked = p.profile === k;
+        profVal.text = PROFILE_LABELS[p.profile] || p.profile || 'Balanced';
+        for (const [c, b] of profBtns) {
+            b.checked = p.profile === c;
             b.reactive = !readOnly;
         }
 
-        const liveCpu = Number.isFinite(p.cpu_watts_live) ? `Live ${p.cpu_watts_live.toFixed(1)}W · ` : '';
-        cpuPwrSub.text = `${liveCpu}Max ${p.cpu_pl_max_w ?? 195}W`;
-        syncWattRow(pl1Ctrl, p.cpu_pl1_w, cfgP.cpu_pl1_w, readOnly, p.cpu_mmio_pl1_w);
-        syncWattRow(pl2Ctrl, p.cpu_pl2_w, cfgP.cpu_pl2_w, readOnly, p.cpu_mmio_pl2_w);
+        const cpuCapStr = p.cpu_pl1_w ? `${p.cpu_pl1_w}W cap` : 'auto';
+        const gpuCapStr = p.gpu_limit_w ? `${p.gpu_limit_w}W cap` : 'auto';
+        powerSummaryLbl.text = `CPU ${fmtWatts(p.cpu_watts_live) || '—'} (${cpuCapStr}) · GPU ${fmtWatts(p.gpu_watts_live) || '—'} (${gpuCapStr})`;
 
-        const hasGpu = Boolean(p.gpu_name || Number.isFinite(p.gpu_watts_live) || p.gpu_max_w);
-        gpuCard.visible = hasGpu;
-        if (hasGpu) {
-            gpuTitle.text = p.gpu_name ? p.gpu_name.replace('NVIDIA GeForce ', '') : 'NVIDIA GPU';
-            const parts = [];
-            if (Number.isFinite(p.gpu_watts_live))
-                parts.push(`${p.gpu_watts_live.toFixed(0)}W`);
-            if (Number.isFinite(p.gpu_util_pct))
-                parts.push(`${p.gpu_util_pct}%`);
-            if (Number.isFinite(p.gpu_clock_mhz))
-                parts.push(`${p.gpu_clock_mhz}MHz`);
-            gpuSub.text = parts.join(' · ') || '–';
-            if (p.gpu_limit_writable) {
-                gpuLimitCtrl.box.visible = true;
-                gpuLockedLbl.visible = false;
-                syncWattRow(gpuLimitCtrl, p.gpu_limit_w, cfgP.gpu_limit_w, readOnly, null);
-            } else {
-                gpuLimitCtrl.box.visible = false;
-                gpuLockedLbl.visible = true;
-                gpuLockedLbl.text = `Current cap ${p.gpu_limit_w ?? p.gpu_default_w ?? '–'}W (board ceiling ${p.gpu_max_w ?? 175}W via Dynamic Boost; Perf unlocks headroom).`;
-            }
+        const uncapped = Boolean(p.uncapped);
+        if (uncapped)
+            uncapCard.add_style_class_name('ac-hw-uncapped-on');
+        else
+            uncapCard.remove_style_class_name('ac-hw-uncapped-on');
+        uncapSub.text = uncapped ? '195W CPU / 175W GPU Active' : 'Stock Thermal Limits';
+        uncapBtn.reactive = !readOnly;
+        stockBtn.reactive = !readOnly;
+
+        pl1Row.val.text = p.cpu_pl1_w ? `${p.cpu_pl1_w}W` : '–';
+        for (const [w, b] of pl1Row.map) {
+            b.checked = p.cpu_pl1_w !== null && Math.abs(p.cpu_pl1_w - w) <= 5;
+            b.reactive = !readOnly;
+        }
+        pl2Row.val.text = p.cpu_pl2_w ? `${p.cpu_pl2_w}W` : '–';
+        for (const [w, b] of pl2Row.map) {
+            b.checked = p.cpu_pl2_w !== null && Math.abs(p.cpu_pl2_w - w) <= 5;
+            b.reactive = !readOnly;
+        }
+        gpuRow.val.text = p.gpu_limit_w ? `${p.gpu_limit_w}W` : '–';
+        for (const [w, b] of gpuRow.map) {
+            b.checked = p.gpu_limit_w !== null && Math.abs(p.gpu_limit_w - w) <= 5;
+            b.reactive = !readOnly && Boolean(p.gpu_limit_writable);
         }
 
-        const govs = Array.isArray(p.cpu_governor_choices) ? p.cpu_governor_choices : [];
-        if (govs.join(',') !== govSig) {
-            govSig = govs.join(',');
-            govBtns.clear();
-            govRow.destroy_all_children();
-            for (const g of ['auto', ...govs]) {
-                const b = new St.Button({
-                    label: g === 'auto' ? 'Auto' : (g === 'performance' ? 'Perf' : 'Powersave'),
-                    style_class: 'ac-hw-chip ac-hw-chip-cyan',
-                    toggle_mode: true,
-                    x_expand: true,
-                    can_focus: true,
-                });
-                b.connect('clicked', () => runHwCmd(['power', 'cpu_governor', g]));
-                govRow.add_child(b);
-                govBtns.set(g, b);
-            }
-        }
-        const activeGov = cfgP.cpu_governor ?? 'auto';
-        for (const [k, b] of govBtns) {
-            b.checked = activeGov === k;
+        const govIsPerf = p.cpu_governor === 'performance';
+        govRow.val.text = govIsPerf ? 'Performance' : 'Balanced';
+        for (const [g, b] of govRow.map) {
+            b.checked = p.cpu_governor === g;
             b.reactive = !readOnly;
         }
 
-        const epps = Array.isArray(p.cpu_epp_choices) ? p.cpu_epp_choices.filter(e => e !== 'default') : [];
-        if (epps.join(',') !== eppSig) {
-            eppSig = epps.join(',');
-            eppBtns.clear();
-            eppRow.destroy_all_children();
-            for (const e of ['auto', ...epps]) {
-                const b = new St.Button({
-                    label: e === 'auto' ? 'Auto' : (EPP_LABELS[e] ?? e),
-                    style_class: 'ac-hw-chip ac-hw-chip-cyan',
-                    toggle_mode: true,
-                    x_expand: true,
-                    can_focus: true,
-                });
-                b.connect('clicked', () => runHwCmd(['power', 'cpu_epp', e]));
-                eppRow.add_child(b);
-                eppBtns.set(e, b);
-            }
-        }
-        const activeEpp = cfgP.cpu_epp ?? 'auto';
-        for (const [k, b] of eppBtns) {
-            b.checked = activeEpp === k;
-            b.reactive = !readOnly;
+        // Disable EPP cleanly when governor == performance (intel_pstate forces EPP=performance)
+        eppRow.val.text = govIsPerf ? 'Locked (Perf gov)' : (EPP_LABELS[p.cpu_epp] || p.cpu_epp || '–');
+        for (const [e, b] of eppRow.map) {
+            b.checked = !govIsPerf && p.cpu_epp === e;
+            b.reactive = !readOnly && !govIsPerf;
         }
 
-        const turboOn = Boolean(p.turbo_enabled);
+        const turboOn = p.turbo_enabled !== false;
         turboBtn.checked = turboOn;
-        turboBtn.label = `Turbo: ${turboOn ? 'ON' : 'OFF'}`;
+        turboBtn.label = `Turbo Boost: ${turboOn ? 'ON' : 'OFF'}`;
         turboBtn.reactive = !readOnly;
 
         const hwpOn = Boolean(p.hwp_dynamic_boost);
         hwpBtn.checked = hwpOn;
-        hwpBtn.label = `HWP Boost: ${hwpOn ? 'ON' : 'OFF'}`;
+        hwpBtn.label = `Dynamic Boost: ${hwpOn ? 'ON' : 'OFF'}`;
         hwpBtn.reactive = !readOnly;
 
-        const tccOff = p.tcc_offset_c ?? 0;
-        tccVal.text = `${p.tcc_ceiling_c ?? (100 - tccOff)}°C`;
-        for (const [off, b] of tccBtns) {
-            b.checked = tccOff === off;
-            b.reactive = !readOnly;
-        }
-
-        sensorBox.destroy_all_children();
-        const extra = (snap.temps ?? []).filter(t => t.label !== 'CPU Package' && t.label !== 'GPU (NVIDIA)').slice(0, 4);
-        if (extra.length === 0) {
-            sensorBox.add_child(new St.Label({text: 'No extra board sensors', style_class: 'ac-hw-card-sub'}));
-        } else {
-            for (const t of extra) {
-                sensorBox.add_child(new St.Label({
-                    text: `${t.label.replace(' (EC)', ' EC')} ${Math.round(t.temp_c)}°`,
-                    style_class: 'ac-hw-sensor-chip',
-                    x_expand: true,
-                    x_align: ALIGN.CENTER,
-                }));
+        // Hide BIOS TCC Ceiling when BIOS has locked MSR 0x1A2
+        const tccWritable = p.tcc_writable !== false;
+        tccRow.wrap.visible = tccWritable;
+        if (tccWritable) {
+            const tccOff = p.tcc_offset_c ?? 0;
+            tccRow.val.text = `${p.tcc_ceiling_c ?? (100 - tccOff)}°C`;
+            for (const [off, b] of tccRow.map) {
+                b.checked = tccOff === off;
+                b.reactive = !readOnly;
             }
         }
 
-        // AlienFX Lights sub-tab
+        // In-place Board Sensors (zero destroy_all_children!)
+        const extra = (snap.temps ?? [])
+            .filter(t => t.label !== 'CPU Package' && t.label !== 'GPU (NVIDIA)')
+            .slice(0, 4);
+        sensorEmptyLbl.visible = extra.length === 0;
+        for (let i = 0; i < sensorPool.length; i++) {
+            const chip = sensorPool[i];
+            if (i < extra.length) {
+                const t = extra[i];
+                chip.text = `${t.label.replace(' (EC)', ' EC')} ${Math.round(t.temp_c)}°`;
+                chip.visible = true;
+            } else {
+                chip.visible = false;
+            }
+        }
+
+        // Lighting sub-tab
         const l = snap.lights ?? {};
         const isStealth = Boolean(l.stealth ?? l.stealth_off);
         const lDisabled = readOnly || !l.available;
-        stealthBtn.reactive = !lDisabled;
-        lightsOnBtn.reactive = !lDisabled;
-        colorCurLbl.text = isStealth ? 'STEALTH OFF' : `#${(l.color1 || '00d4ff').toUpperCase()}`;
+        powerLightBtn.checked = !isStealth;
+        powerLightBtn.label = isStealth ? 'Off' : 'On';
+        powerLightBtn.reactive = !lDisabled;
+        colorCurLbl.text = isStealth ? 'Off' : `#${(l.color1 || '00d4ff').toUpperCase()}`;
+
         for (const [hex, btn] of swatchBtns) {
             btn.checked = !isStealth && (l.color1 || '').toLowerCase() === hex;
             btn.reactive = !lDisabled;
         }
         const br = clamp(l.brightness ?? 80, 0, 100);
         if (!brightBar.isDragging) {
+            localBright = br;
             brightLbl.text = `${br}%`;
             brightBar.setValues(br / 100, null, 'rgb');
         }
@@ -1463,6 +1504,9 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
             b.checked = Math.abs(spd - val) <= 15;
             b.reactive = !lDisabled;
         }
+        const modeObj = LIGHT_MODES.find(m => m.key === activeMode);
+        fxDrawer.setSummary(`${modeObj?.label || 'Static'} · ${isStealth ? 'Off' : `${br}%`}`);
+
         const ctrls = [];
         if (l.keyboard_present)
             ctrls.push('Keyboard APIv5');
@@ -1485,13 +1529,19 @@ export function createHardwareTab({runHwCmd: rawRunHwCmd, installDaemon = null, 
     return {
         actor,
         updateSnapshot,
+        applySnapshot: (snap, meta) => updateSnapshot(snap, meta?.streamActive, meta?.lastError),
         getBadgeLevel,
+        badgeLevel: getBadgeLevel,
         selectSubTab,
         destroy() {
             destroyed = true;
             if (feedbackTimerId) {
                 GLib.source_remove(feedbackTimerId);
                 feedbackTimerId = 0;
+            }
+            if (errorTimerId) {
+                GLib.source_remove(errorTimerId);
+                errorTimerId = 0;
             }
             for (const entry of fanCards.values())
                 entry.destroyTimer?.();

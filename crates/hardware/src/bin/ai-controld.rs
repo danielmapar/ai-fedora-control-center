@@ -1,7 +1,7 @@
 //! `ai-controld`: pure Rust privileged hardware, AlienFX RGB, and kernel speed daemon.
 
 use ai_control_hardware::engine::ControlEngine;
-use ai_control_hardware::hardware::SysfsRoots;
+use ai_control_hardware::hardware::{Hardware, SysfsRoots};
 use ai_control_hardware::protocol::{DEFAULT_CONFIG_PATH, DEFAULT_SOCKET_PATH, VERSION};
 use ai_control_hardware::server::SocketServer;
 use clap::Parser;
@@ -41,6 +41,11 @@ struct Args {
 
     #[arg(long)]
     dry_run: bool,
+
+    /// Restore boot-captured hardware defaults from `/run/ai-control/boot-defaults.json` and exit.
+    /// Invoked by systemd `ExecStopPost` so even SIGKILL/crash stops never leave clamps active.
+    #[arg(long)]
+    restore_defaults: bool,
 }
 
 fn install_signal_handlers() {
@@ -58,6 +63,16 @@ fn install_signal_handlers() {
 
 fn main() {
     let args = Args::parse();
+
+    if args.restore_defaults {
+        let roots = SysfsRoots::default();
+        match Hardware::restore_boot_defaults_from_disk(roots, args.dry_run) {
+            Ok(true) => eprintln!("[ai-controld] restored boot-captured hardware defaults"),
+            Ok(false) => {}
+            Err(e) => eprintln!("[ai-controld] warning restoring boot defaults: {e}"),
+        }
+        return;
+    }
 
     let server = match SocketServer::bind(
         &args.socket,
@@ -90,10 +105,16 @@ fn main() {
         args.dry_run
     );
 
-    server.run(Arc::clone(&engine));
+    let run_res = server.run(Arc::clone(&engine));
 
-    eprintln!("[ai-controld] shutting down cleanly");
     WAKE_WRITE_FD.store(-1, Ordering::SeqCst);
     engine.stop();
     let _ = control_thread.join();
+    engine.restore_on_shutdown();
+
+    if let Err(e) = run_res {
+        eprintln!("[ai-controld] fatal server loop error: {e}");
+        std::process::exit(1);
+    }
+    eprintln!("[ai-controld] shutting down cleanly");
 }

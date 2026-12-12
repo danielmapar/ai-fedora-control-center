@@ -5,18 +5,21 @@ use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Access, FlockOperation, OFlags, access, fcntl_getfl, fcntl_setfl, flock, statvfs};
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -369,6 +372,24 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+/// Kill an entire child process group (`SIGTERM` -> up to 200ms -> `SIGKILL`) so
+/// timed-out subprocesses can never leak grandchildren or hold stdout/stderr pipes open.
+fn kill_child_group(child: &mut Child) {
+    let raw_pid = child.id() as i32;
+    if let Some(pgid) = Pid::from_raw(raw_pid) {
+        let _ = kill_process_group(pgid, Signal::TERM);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
 pub fn run_cmd(
     argv: &[&str],
     timeout_s: f64,
@@ -385,12 +406,13 @@ pub fn run_cmd(
             stderr: "empty argv".to_string(),
         };
     }
-    let eff = Duration::from_secs_f64((timeout_s * timeout_scale).max(5.0));
+    let eff = Duration::from_secs_f64((timeout_s * timeout_scale).max(1.0));
     if let Some(c) = console {
         c.debug(&format!("$ {}", argv.join(" ")));
     }
     let mut cmd = Command::new(argv[0]);
     cmd.args(&argv[1..]);
+    cmd.process_group(0);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_text.is_some() {
         cmd.stdin(Stdio::piped());
@@ -449,7 +471,7 @@ pub fn run_cmd(
         let elapsed = start.elapsed();
         if elapsed >= eff {
             timed_out = true;
-            let _ = child.kill();
+            kill_child_group(&mut child);
             break;
         }
         let rem = eff.saturating_sub(elapsed);
@@ -492,7 +514,7 @@ pub fn run_cmd(
             Ok(0) => {
                 // Deadline hit
                 timed_out = true;
-                let _ = child.kill();
+                kill_child_group(&mut child);
                 break;
             }
             Ok(_) => {
@@ -539,7 +561,7 @@ pub fn run_cmd(
                 Ok(None) => {
                     if start.elapsed() >= eff {
                         timed_out = true;
-                        let _ = child.kill();
+                        kill_child_group(&mut child);
                         let _ = child.wait();
                         break 124;
                     }
@@ -592,31 +614,96 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Connection-Pooled Rustls HTTP Client + Fail-Closed Verified Downloads
+// Connection-Pooled Rustls HTTP Client + Gzip + Conditional ETag/TTL Cache
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HttpCacheEntry {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    fetched_at_secs: u64,
+    body: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HttpCacheStore {
+    entries: HashMap<String, HttpCacheEntry>,
+}
 
 #[derive(Clone)]
 pub struct HttpClient {
     agent: ureq::Agent,
     no_redirect_agent: ureq::Agent,
+    check_mode: bool,
+    cache_path: Option<PathBuf>,
+    allow_cache_write: bool,
+    cache: Arc<Mutex<HttpCacheStore>>,
+}
+
+fn now_secs_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl HttpClient {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::new_configured(false, None, false)
+    }
+
+    pub fn new_configured(
+        check_mode: bool,
+        cache_path: Option<PathBuf>,
+        allow_cache_write: bool,
+    ) -> Self {
+        let conn_to = if check_mode { 5 } else { 10 };
+        let read_to = if check_mode { 10 } else { 30 };
         let agent = ureq::AgentBuilder::new()
             .user_agent(USER_AGENT)
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
+            .timeout_connect(Duration::from_secs(conn_to))
+            .timeout_read(Duration::from_secs(read_to))
             .build();
         let no_redirect_agent = ureq::AgentBuilder::new()
             .user_agent(USER_AGENT)
             .redirects(0)
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(20))
+            .timeout_connect(Duration::from_secs(conn_to))
+            .timeout_read(Duration::from_secs(read_to))
             .build();
+        let store = cache_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<HttpCacheStore>(&raw).ok())
+            .unwrap_or_default();
         Self {
             agent,
             no_redirect_agent,
+            check_mode,
+            cache_path,
+            allow_cache_write,
+            cache: Arc::new(Mutex::new(store)),
+        }
+    }
+
+    pub fn flush_cache(&self) {
+        if !self.allow_cache_write {
+            return;
+        }
+        let Some(ref path) = self.cache_path else {
+            return;
+        };
+        let Ok(guard) = self.cache.lock() else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&*guard) {
+            if let Some(p) = path.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let tmp = path.with_file_name(format!(".http-cache.{}.tmp", tmp_tag()));
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
         }
     }
 
@@ -624,9 +711,19 @@ impl HttpClient {
         if !url.starts_with("https://") {
             return Err(format!("Refusing non-HTTPS URL: {url}"));
         }
+        let eff_retries = if self.check_mode { 1 } else { retries.max(1) };
+        let eff_timeout = if self.check_mode {
+            timeout_s.min(8)
+        } else {
+            timeout_s
+        };
         let mut last_err = String::new();
-        for attempt in 0..retries.max(1) {
-            let mut req = self.agent.get(url).timeout(Duration::from_secs(timeout_s));
+        for attempt in 0..eff_retries {
+            let mut req = self
+                .agent
+                .get(url)
+                .set("Accept-Encoding", "gzip")
+                .timeout(Duration::from_secs(eff_timeout));
             if url.starts_with("https://api.github.com/")
                 && let Ok(tok) = env::var("GITHUB_TOKEN").or_else(|_| env::var("GH_TOKEN"))
                 && !tok.is_empty()
@@ -651,14 +748,144 @@ impl HttpClient {
                     last_err = format!("{e}");
                 }
             }
-            if attempt + 1 < retries {
-                thread::sleep(Duration::from_millis(1200 * (attempt as u64 + 1)));
+            if attempt + 1 < eff_retries {
+                thread::sleep(Duration::from_millis(1000 * (attempt as u64 + 1)));
             }
         }
         Err(last_err)
     }
 
+    /// Fetch a prefix byte range (e.g., first 8 KiB of a multi-MB CHANGELOG) for fast version checks.
+    pub fn get_range_text(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout_s: u64,
+    ) -> Result<String, String> {
+        if !url.starts_with("https://") {
+            return Err(format!("Refusing non-HTTPS URL: {url}"));
+        }
+        let eff_timeout = if self.check_mode {
+            timeout_s.min(8)
+        } else {
+            timeout_s
+        };
+        let range_hdr = format!("bytes=0-{}", max_bytes.saturating_sub(1));
+        let resp = self
+            .agent
+            .get(url)
+            .set("Range", &range_hdr)
+            .timeout(Duration::from_secs(eff_timeout))
+            .call()
+            .map_err(|e| format!("range GET {url}: {e}"))?;
+        let mut buf = Vec::with_capacity(max_bytes.min(65536));
+        resp.into_reader()
+            .take(max_bytes as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read range {url}: {e}"))?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// Conditional ETag / Last-Modified + optional fresh-TTL cached text fetch (uses gzip!).
+    pub fn get_text_cached(
+        &self,
+        url: &str,
+        timeout_s: u64,
+        ttl_secs: u64,
+    ) -> Result<String, String> {
+        if !url.starts_with("https://") {
+            return Err(format!("Refusing non-HTTPS URL: {url}"));
+        }
+        let now = now_secs_u64();
+        let cached = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|g| g.entries.get(url).cloned());
+        if let Some(ref entry) = cached
+            && ttl_secs > 0
+            && now.saturating_sub(entry.fetched_at_secs) < ttl_secs
+        {
+            return Ok(entry.body.clone());
+        }
+
+        let eff_timeout = if self.check_mode {
+            timeout_s.min(8)
+        } else {
+            timeout_s
+        };
+        let mut req = self
+            .agent
+            .get(url)
+            .set("Accept-Encoding", "gzip")
+            .timeout(Duration::from_secs(eff_timeout));
+        if let Some(ref entry) = cached {
+            if let Some(ref etag) = entry.etag {
+                req = req.set("If-None-Match", etag);
+            } else if let Some(ref lm) = entry.last_modified {
+                req = req.set("If-Modified-Since", lm);
+            }
+        }
+        match req.call() {
+            Ok(resp) => {
+                if resp.status() == 304
+                    && let Some(entry) = cached
+                {
+                    if let Ok(mut g) = self.cache.lock() {
+                        g.entries.insert(
+                            url.to_string(),
+                            HttpCacheEntry {
+                                fetched_at_secs: now,
+                                ..entry.clone()
+                            },
+                        );
+                    }
+                    return Ok(entry.body);
+                }
+                let etag = resp.header("etag").map(String::from);
+                let last_modified = resp.header("last-modified").map(String::from);
+                let mut buf = Vec::new();
+                resp.into_reader()
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("read {url}: {e}"))?;
+                let body = String::from_utf8_lossy(&buf).into_owned();
+                if let Ok(mut g) = self.cache.lock() {
+                    g.entries.insert(
+                        url.to_string(),
+                        HttpCacheEntry {
+                            etag,
+                            last_modified,
+                            fetched_at_secs: now,
+                            body: body.clone(),
+                        },
+                    );
+                }
+                Ok(body)
+            }
+            Err(ureq::Error::Status(304, _)) => {
+                if let Some(entry) = cached {
+                    if let Ok(mut g) = self.cache.lock() {
+                        g.entries.insert(
+                            url.to_string(),
+                            HttpCacheEntry {
+                                fetched_at_secs: now,
+                                ..entry.clone()
+                            },
+                        );
+                    }
+                    Ok(entry.body)
+                } else {
+                    Err(format!("HTTP 304 without cache entry for {url}"))
+                }
+            }
+            Err(e) => Err(format!("{e}")),
+        }
+    }
+
     pub fn get_text(&self, url: &str, timeout_s: u64) -> Result<String, String> {
+        if self.check_mode {
+            return self.get_text_cached(url, timeout_s, 180);
+        }
         let bytes = self.get_bytes(url, timeout_s, 3)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -670,10 +897,20 @@ impl HttpClient {
 
     pub fn github_latest_tag(&self, owner: &str, repo: &str) -> Result<String, String> {
         let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+        let cache_key = format!("gh-tag:{owner}/{repo}");
+        let now = now_secs_u64();
+        if self.check_mode
+            && let Ok(g) = self.cache.lock()
+            && let Some(entry) = g.entries.get(&cache_key)
+            && now.saturating_sub(entry.fetched_at_secs) < 180
+        {
+            return Ok(entry.body.clone());
+        }
+        let eff_timeout = if self.check_mode { 8 } else { 20 };
         let resp = self
             .no_redirect_agent
             .head(&url)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(eff_timeout))
             .call();
         let location = match resp {
             Ok(r) => r
@@ -691,7 +928,19 @@ impl HttpClient {
                 "Unexpected GitHub redirect for {owner}/{repo}: {location}"
             ));
         };
-        Ok(percent_decode(tag_raw.trim_matches('/')))
+        let tag = percent_decode(tag_raw.trim_matches('/'));
+        if let Ok(mut g) = self.cache.lock() {
+            g.entries.insert(
+                cache_key,
+                HttpCacheEntry {
+                    etag: None,
+                    last_modified: None,
+                    fetched_at_secs: now,
+                    body: tag.clone(),
+                },
+            );
+        }
+        Ok(tag)
     }
 
     pub fn github_release_asset_sha256(
@@ -1455,27 +1704,13 @@ fn parse_first_u64(s: &str) -> Option<u64> {
     s.split_whitespace().next()?.parse::<u64>().ok()
 }
 
-pub fn rpm_ver_cmp(installed: &str, candidate: &str, env_map: &HashMap<String, String>) -> std::cmp::Ordering {
-    let path_var = env_map.get("PATH").map(|s| s.as_str()).unwrap_or("");
-    if let Some(vc) = which_in_path("rpmdev-vercmp", path_var) {
-        let vc_s = vc.to_string_lossy().to_string();
-        let p = run_cmd(
-            &[&vc_s, installed, candidate],
-            10.0,
-            Some(env_map),
-            None,
-            None,
-            None,
-            1.0,
-        );
-        match p.code {
-            12 => return std::cmp::Ordering::Greater,
-            0 => return std::cmp::Ordering::Equal,
-            11 => return std::cmp::Ordering::Less,
-            _ => {}
-        }
-    }
-    crate::model::ver_cmp(candidate, installed)
+pub fn rpm_ver_cmp(
+    installed: &str,
+    candidate: &str,
+    _env_map: &HashMap<String, String>,
+) -> std::cmp::Ordering {
+    // Returns Ordering::Greater iff candidate > installed (matches existing callers & rpmdev-vercmp)
+    crate::model::rpmvercmp_evr(candidate, installed)
 }
 
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {

@@ -1,455 +1,480 @@
-// Tab 3 — Optimize: NVMe HD trash reclamation + live OS/app speed & resource optimization.
+// AI Fedora Control Center — Tab 3: Optimize (Storage, Plain-English Speed Tuning & Cleanup).
 
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
 import {
-    ALIGN, AcBar, add, clamp, clearBox, clip, fmtBytes, fmtGiB, hbox, lbl,
-    makeChip, makeRingStack, maxLevel, num, statusLevel, vbox, wrapped,
+    ALIGN, AcBar, add, clip, fmtBytes, fmtGiB, hbox, lbl, makeChip, makeDrawer,
+    makeRingStack, maxLevel, num, vbox, wrapped,
 } from './widgets.js';
 
-const CONFIRM_MS = 4000;
-
-const CLEANUP_ROWS = [
-    {id: 'clean-safe-caches', title: 'App, Browser & Trash Caches', icon: 'user-trash-symbolic'},
-    {id: 'clean-system', title: 'DNF5, Journal & Flatpak Unused', icon: 'drive-harddisk-symbolic'},
-    {id: 'clean-podman', title: 'Podman Layers & Volumes', icon: 'package-x-generic-symbolic'},
-    {id: 'clean-versions', title: 'Superseded Tool Versions', icon: 'document-revert-symbolic'},
-    {id: 'clean-deep', title: 'Deep Builds, Worktrees & Downloads', icon: 'edit-clear-all-symbolic'},
+const CLEAN_ROWS = [
+    {id: 'clean-safe-caches', title: 'Browser & App Caches', icon: 'user-trash-symbolic'},
+    {id: 'clean-system', title: 'System & Package Caches', icon: 'drive-harddisk-symbolic'},
+    {id: 'clean-podman', title: 'Containers & Images', icon: 'package-x-generic-symbolic'},
+    {id: 'clean-versions', title: 'Old Tool Versions', icon: 'document-open-recent-symbolic'},
+    {id: 'clean-deep', title: 'Dev Builds & Worktrees', icon: 'applications-development-symbolic'},
 ];
 
-function extractDisk(snap) {
-    const d = snap?.disk_after || snap?.disk_before || null;
-    if (!d)
-        return null;
-    const rootTotal = Number(d.btrfs_total_bytes || d.root_total_bytes || d.root?.total_bytes || 0);
-    const rootUsed = Number(d.btrfs_used_bytes ?? d.root_used_bytes ?? d.root?.used_bytes ?? 0);
-    const rootAvail = Number(d.root_avail_bytes ?? d.root?.avail_bytes ?? Math.max(0, rootTotal - rootUsed));
-    const bootTotal = Number(d.boot_total_bytes || d.boot?.total_bytes || 0);
-    const bootUsed = Number(d.boot_used_bytes ?? d.boot?.used_bytes ?? 0);
-    const bootAvail = Number(d.boot_avail_bytes ?? d.boot?.avail_bytes ?? Math.max(0, bootTotal - bootUsed));
-    return {rootTotal, rootUsed, rootAvail, bootTotal, bootUsed, bootAvail};
+function setChip(chip, text, level) {
+    chip.style_class = `ac-chip ac-level-${level}`;
+    const kids = chip.get_children();
+    if (kids[1])
+        kids[1].text = text;
 }
 
-function getResults(snap) {
-    if (Array.isArray(snap?.results))
-        return snap.results;
-    if (Array.isArray(snap?.tasks))
-        return snap.tasks;
-    return [];
-}
-
-function formatPsi(v) {
-    const n = num(v);
-    if (!Number.isFinite(n))
-        return '—';
-    return `${n.toFixed(1)}%`;
-}
-
-function psiLevel(cpu, mem, io) {
-    const peak = Math.max(num(cpu) || 0, num(mem) || 0, num(io) || 0);
-    if (peak >= 15)
+function pctLevel(pct, warnAt = 80, badAt = 92) {
+    if (pct >= badAt)
         return 'bad';
-    if (peak >= 3)
+    if (pct >= warnAt)
         return 'warn';
     return 'ok';
 }
 
 export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}) {
-    const actor = vbox('ac-tab-page ac-optimize', {x_expand: true});
+    const page = vbox('ac-tab-page ac-optimize', {x_expand: true});
 
-    let armedAction = null; // 'deep' | 'aggressive' | null
-    let armTimerId = 0;
-    let hwBusy = false;
-    let lastActionMsg = '';
+    let updSnap = null;
+    let hwSnap = null;
+    let busy = false;
+    let destroyed = false;
+    let feedbackTimerId = 0;
 
     // -------------------------------------------------------------------------
-    // 1. Storage & Memory Hero Card (NVMe Ring + /boot Bar + RAM/ZRAM + PSI)
+    // 1. Storage & Memory Hero Card
     // -------------------------------------------------------------------------
-    const heroCard = vbox('ac-card ac-opt-hero-card', {x_expand: true});
+    const heroCard = vbox('ac-card', {x_expand: true});
     const heroTop = hbox('ac-gauge-hero-sm', {x_expand: true, y_align: ALIGN.CENTER});
-    const nvmeGauge = makeRingStack('ac-ring-lg', 0, 'Btrfs', 'ok');
+    const diskRing = makeRingStack('ac-ring-md', 0, 'used', 'ok');
 
     const heroInfo = vbox('ac-gauge-info', {x_expand: true, y_align: ALIGN.CENTER});
-    const nvmeTitleRow = hbox('ac-gauge-title', {x_expand: true, y_align: ALIGN.CENTER});
-    const nvmeTitle = lbl('NVMe Root', 'ac-gauge-label', {x_expand: true, y_align: ALIGN.CENTER});
-    const reclaimPill = lbl('0 B cleanable', 'ac-tag ac-level-ok', {y_align: ALIGN.CENTER});
-    add(nvmeTitleRow, nvmeTitle, reclaimPill);
+    const heroTitleRow = hbox('ac-gauge-title', {x_expand: true, y_align: ALIGN.CENTER});
+    const heroTitle = lbl('NVMe Storage', 'ac-gauge-label', {x_expand: true, y_align: ALIGN.CENTER});
+    const healthTag = lbl('System Smooth', 'ac-tag ac-level-ok', {y_align: ALIGN.CENTER});
+    add(heroTitleRow, heroTitle, healthTag);
 
-    const nvmeFreeLbl = lbl('Scanning Btrfs storage…', 'ac-gauge-reset');
-    const bootMeta = hbox('ac-extra-head', {x_expand: true});
-    const bootLbl = lbl('/boot', 'ac-extra-label', {x_expand: true});
-    const bootVal = lbl('—', 'ac-extra-value');
-    add(bootMeta, bootLbl, bootVal);
+    const diskFreeLbl = lbl('Checking disk…', 'ac-gauge-reset', {x_expand: true});
+    const diskSubLbl = lbl('', 'ac-row-detail', {x_expand: true});
+    add(heroInfo, heroTitleRow, diskFreeLbl, diskSubLbl);
+    add(heroTop, diskRing.stack, heroInfo);
+    heroCard.add_child(heroTop);
+
+    // /boot & Memory bars
+    const bootHead = hbox('ac-extra-head', {x_expand: true, y_align: ALIGN.CENTER});
+    const bootVal = lbl('—', 'ac-extra-value', {y_align: ALIGN.CENTER});
+    add(bootHead, lbl('/boot Partition', 'ac-extra-label', {x_expand: true}), bootVal);
     const bootBar = new AcBar('ac-bar', 0);
 
-    const ramMeta = hbox('ac-extra-head', {x_expand: true});
-    const ramLbl = lbl('RAM & ZRAM', 'ac-extra-label', {x_expand: true});
-    const ramVal = lbl('—', 'ac-extra-value');
-    add(ramMeta, ramLbl, ramVal);
+    const ramHead = hbox('ac-extra-head', {x_expand: true, y_align: ALIGN.CENTER});
+    const ramVal = lbl('—', 'ac-extra-value', {y_align: ALIGN.CENTER});
+    add(ramHead, lbl('Memory (RAM)', 'ac-extra-label', {x_expand: true}), ramVal);
     const ramBar = new AcBar('ac-bar', 0);
 
-    add(heroInfo, nvmeTitleRow, nvmeFreeLbl, bootMeta, bootBar, ramMeta, ramBar);
-    add(heroTop, nvmeGauge.stack, heroInfo);
-
-    // Live PSI responsiveness strip inside Hero Card
-    const psiStrip = hbox('ac-psi-strip', {x_expand: true, y_align: ALIGN.CENTER});
-    const psiTitle = lbl('Stall Pressure (10s)', 'ac-psi-title', {x_expand: true, y_align: ALIGN.CENTER});
-    const psiCpu = lbl('CPU —', 'ac-psi-pill');
-    const psiMem = lbl('MEM —', 'ac-psi-pill');
-    const psiIo = lbl('I/O —', 'ac-psi-pill');
-    add(psiStrip, psiTitle, psiCpu, psiMem, psiIo);
-
-    add(heroCard, heroTop, psiStrip);
+    add(heroCard, bootHead, bootBar, ramHead, ramBar);
+    page.add_child(heroCard);
 
     // -------------------------------------------------------------------------
-    // 2. OS & App Speed Optimizer Card (Live via ai-controld, zero sudo prompt)
+    // 2. Speed Tuning Card (plain English + collapsible Kernel & Maintenance drawer)
     // -------------------------------------------------------------------------
-    const speedSection = vbox('ac-section', {x_expand: true});
-    const speedHead = hbox('ac-section-head', {x_expand: true, y_align: ALIGN.CENTER});
-    const speedHeadTitle = lbl('OS & APP SPEED TUNING', 'ac-section-title', {x_expand: true, y_align: ALIGN.CENTER});
-    const speedStateChip = makeChip('Checking', 'idle');
-    add(speedHead, speedHeadTitle, speedStateChip);
-
     const speedCard = vbox('ac-card ac-speed-card', {x_expand: true});
-    const vmRow = hbox('ac-kv-row', {x_expand: true});
-    const vmKey = lbl('Kernel VM Latency', 'ac-kv-key', {x_expand: true});
-    const vmVal = lbl('—', 'ac-kv-val');
-    add(vmRow, vmKey, vmVal);
+    const speedHead = hbox('ac-row-top', {x_expand: true, y_align: ALIGN.CENTER});
+    const speedTitle = lbl('Low-Latency Mode', 'ac-gauge-label', {x_expand: true, y_align: ALIGN.CENTER});
+    const speedChip = makeChip('Off', 'idle');
+    add(speedHead, speedTitle, speedChip);
 
-    const ioRow = hbox('ac-kv-row', {x_expand: true});
-    const ioKey = lbl('NVMe I/O & Load', 'ac-kv-key', {x_expand: true});
-    const ioVal = lbl('—', 'ac-kv-val');
-    add(ioRow, ioKey, ioVal);
+    const speedDesc = wrapped(
+        'Tunes memory caching and NVMe I/O for snappier apps and lower latency.',
+        'ac-row-detail',
+        {x_expand: true}
+    );
 
-    const speedFeedback = wrapped('', 'ac-opt-feedback', {visible: false});
-
-    const speedBtns = hbox('ac-actions-row', {x_expand: true});
-    const btnOptimize = new St.Button({
+    const speedActions = hbox('ac-actions-row', {x_expand: true});
+    const toggleSpeedBtn = new St.Button({
+        label: 'Enable Speed Tuning',
         style_class: 'ac-button ac-button-accent',
-        label: 'Optimize Speed',
         can_focus: true,
         x_expand: true,
     });
-    const btnBoost = new St.Button({
+    const boostBtn = new St.Button({
+        label: 'Quick Boost',
         style_class: 'ac-button',
-        label: 'Boost + TRIM',
         can_focus: true,
         x_expand: true,
     });
-    const btnReset = new St.Button({
-        style_class: 'ac-button',
-        label: 'Stock',
-        can_focus: true,
-    });
+    add(speedActions, toggleSpeedBtn, boostBtn);
 
-    const runOptCmd = async (args, pendingText) => {
-        if (hwBusy)
-            return;
-        hwBusy = true;
-        btnOptimize.reactive = false;
-        btnBoost.reactive = false;
-        btnReset.reactive = false;
-        speedFeedback.text = pendingText;
-        speedFeedback.visible = true;
-        scheduleFit?.();
-        try {
-            const res = await runHwCmd(args);
-            lastActionMsg = res?.last_action_note || (res?.ok ? 'Applied kernel optimization.' : (res?.error || 'Daemon required (run sudo ./install.sh --daemon).'));
-            speedFeedback.text = clip(lastActionMsg, 140);
-            speedFeedback.visible = Boolean(lastActionMsg);
-        } catch (e) {
-            lastActionMsg = clip(e?.message || `${e}`, 140);
-            speedFeedback.text = lastActionMsg;
-            speedFeedback.visible = true;
-        } finally {
-            hwBusy = false;
-            btnOptimize.reactive = true;
-            btnBoost.reactive = true;
-            btnReset.reactive = true;
-            scheduleFit?.();
-        }
+    const feedbackLbl = wrapped('', 'ac-opt-feedback', {x_expand: true, visible: false});
+
+    // Collapsible Kernel & Maintenance Drawer (collapsed by default)
+    const kernelDrawer = makeDrawer('Kernel & Maintenance', {
+        summary: 'Strain · Cache · TRIM',
+        onToggle: () => scheduleFit?.(),
+    });
+    const psiVal = lbl('CPU 0.0% · Mem 0.0% · Disk 0.0%', 'ac-kv-val');
+    const swapVal = lbl('—', 'ac-kv-val');
+    const nvmeVal = lbl('—', 'ac-kv-val');
+    const thpVal = lbl('—', 'ac-kv-val');
+    const makeKv = (k, valLbl) => {
+        const r = hbox('ac-kv-row', {x_expand: true, y_align: ALIGN.CENTER});
+        add(r, lbl(k, 'ac-kv-key', {x_expand: true}), valLbl);
+        return r;
     };
+    const maintRow = hbox('ac-actions-row', {x_expand: true});
+    const dropBtn = new St.Button({label: 'Drop Caches', style_class: 'ac-button', can_focus: true, x_expand: true});
+    const trimBtn = new St.Button({label: 'Trim SSD', style_class: 'ac-button', can_focus: true, x_expand: true});
+    const resetBtn = new St.Button({label: 'Defaults', style_class: 'ac-button', can_focus: true});
+    add(maintRow, dropBtn, trimBtn, resetBtn);
 
-    btnOptimize.connect('clicked', () => runOptCmd(['optimize', 'apply'], 'Applying low-latency VM & NVMe tuning…'));
-    btnBoost.connect('clicked', () => runOptCmd(['optimize', 'boost'], 'Dropping page cache, running NVMe TRIM & tuning…'));
-    btnReset.connect('clicked', () => runOptCmd(['optimize', 'reset'], 'Restoring stock Fedora kernel defaults…'));
+    add(kernelDrawer.body,
+        makeKv('System Strain', psiVal),
+        makeKv('Swap / Cache', swapVal),
+        makeKv('NVMe Scheduler', nvmeVal),
+        makeKv('Memory Policy', thpVal),
+        maintRow);
 
-    add(speedBtns, btnOptimize, btnBoost, btnReset);
-    add(speedCard, vmRow, ioRow, speedFeedback, speedBtns);
-    add(speedSection, speedHead, speedCard);
+    add(speedCard, speedHead, speedDesc, speedActions, feedbackLbl, kernelDrawer.box);
+    page.add_child(speedCard);
 
     // -------------------------------------------------------------------------
-    // 3. NVMe & App Trash Reclamation Card (3-Tier Safe / Deep / Aggressive)
+    // 3. Storage Cleanup Card (5 in-place rows + calm Confirm/Cancel review bar)
     // -------------------------------------------------------------------------
-    const cleanSection = vbox('ac-section', {x_expand: true});
-    const cleanHead = hbox('ac-section-head', {x_expand: true, y_align: ALIGN.CENTER});
-    const cleanHeadTitle = lbl('STORAGE & APP TRASH CLEANER', 'ac-section-title', {x_expand: true, y_align: ALIGN.CENTER});
-    const cleanTotalAside = lbl('Scanning…', 'ac-section-aside', {y_align: ALIGN.CENTER});
-    add(cleanHead, cleanHeadTitle, cleanTotalAside);
+    const cleanCard = vbox('ac-card', {x_expand: true});
+    const cleanHead = hbox('ac-row-top', {x_expand: true, y_align: ALIGN.CENTER});
+    const cleanTitle = lbl('Storage Cleanup', 'ac-gauge-label', {x_expand: true, y_align: ALIGN.CENTER});
+    const cleanTotalLbl = lbl('Scanning…', 'ac-section-aside', {y_align: ALIGN.CENTER});
+    add(cleanHead, cleanTitle, cleanTotalLbl);
 
-    const cleanCard = vbox('ac-card ac-list-card', {x_expand: true});
-
-    const cleanBtns = hbox('ac-actions-row', {x_expand: true});
-    const btnSafe = new St.Button({
-        style_class: 'ac-button',
-        label: 'Safe Clean',
-        can_focus: true,
-        x_expand: true,
-    });
-    const btnDeep = new St.Button({
-        style_class: 'ac-button ac-button-accent',
-        label: 'Deep Clean',
-        can_focus: true,
-        x_expand: true,
-    });
-    const btnAggr = new St.Button({
-        style_class: 'ac-button',
-        label: 'Aggressive…',
-        can_focus: true,
-    });
-    const armNote = wrapped('', 'ac-opt-warn-note', {visible: false});
-
-    function clearArm() {
-        if (armTimerId) {
-            GLib.source_remove(armTimerId);
-            armTimerId = 0;
-        }
-        armedAction = null;
-        btnDeep.label = 'Deep Clean';
-        btnDeep.remove_style_class_name('ac-button-armed');
-        btnAggr.label = 'Aggressive…';
-        btnAggr.remove_style_class_name('ac-button-armed');
-        armNote.visible = false;
+    const rowsBox = vbox('ac-clean-rows', {x_expand: true});
+    const cleanRowMap = new Map();
+    for (const spec of CLEAN_ROWS) {
+        const row = hbox('ac-row ac-row-compact', {x_expand: true, y_align: ALIGN.CENTER});
+        const icon = new St.Icon({icon_name: spec.icon, style_class: 'ac-row-icon', y_align: ALIGN.CENTER});
+        const txt = vbox('ac-row-text', {x_expand: true});
+        const nameLbl = lbl(spec.title, 'ac-row-name', {x_expand: true});
+        const detLbl = lbl('Checking…', 'ac-row-detail', {x_expand: true});
+        add(txt, nameLbl, detLbl);
+        const chip = makeChip('0 B', 'idle');
+        add(row, icon, txt, chip);
+        rowsBox.add_child(row);
+        cleanRowMap.set(spec.id, {row, detLbl, chip});
     }
 
-    function armOrRun(kind) {
-        if (armedAction === kind) {
-            clearArm();
-            if (kind === 'deep') {
-                launchUpdaterTerminal(
-                    ['--cleanup-only', '--cleanup', 'deep'],
-                    'AI Control — Deep NVMe & App Cleanup'
-                );
-            } else {
-                launchUpdaterTerminal(
-                    ['--cleanup-only', '--cleanup', 'aggressive'],
-                    'AI Control — Aggressive NVMe Reclamation'
-                );
-            }
-            return;
-        }
-        clearArm();
-        armedAction = kind;
-        if (kind === 'deep') {
-            btnDeep.label = 'Confirm Deep';
-            btnDeep.add_style_class_name('ac-button-armed');
-            armNote.text = 'Click again within 4s to remove merged worktrees, stale builds, & old caches.';
-        } else {
-            btnAggr.label = 'Confirm All';
-            btnAggr.add_style_class_name('ac-button-armed');
-            armNote.text = 'Click again within 4s for aggressive cleanup (terminal asks for AGGRESSIVE).';
-        }
-        armNote.visible = true;
+    // Primary Cleanup Buttons
+    const cleanActions = hbox('ac-actions-row', {x_expand: true});
+    const safeCleanBtn = new St.Button({
+        label: 'Safe Clean',
+        style_class: 'ac-button ac-button-accent',
+        can_focus: true,
+        x_expand: true,
+    });
+    safeCleanBtn.connect('clicked', () =>
+        launchUpdaterTerminal(['--cleanup-only', '--cleanup', 'safe'], 'AI Control — Safe Clean'));
+
+    const deepCleanBtn = new St.Button({
+        label: 'Deep Clean',
+        style_class: 'ac-button',
+        can_focus: true,
+        x_expand: true,
+    });
+    add(cleanActions, safeCleanBtn, deepCleanBtn);
+
+    // Calm Persistent Inline Confirmation Bar for Deep Clean (NO 4s countdown!)
+    const deepConfirmBox = vbox('ac-confirm-bar', {x_expand: true, visible: false});
+    const deepConfirmText = wrapped(
+        'Removes stale dev build directories and verified merged git worktrees.',
+        'ac-opt-warn-note',
+        {x_expand: true}
+    );
+    const deepConfirmRow = hbox('ac-actions-row', {x_expand: true});
+    const deepGoBtn = new St.Button({
+        label: 'Confirm Deep Clean',
+        style_class: 'ac-button ac-button-armed',
+        can_focus: true,
+        x_expand: true,
+    });
+    const deepCancelBtn = new St.Button({
+        label: 'Cancel',
+        style_class: 'ac-button',
+        can_focus: true,
+    });
+    add(deepConfirmRow, deepGoBtn, deepCancelBtn);
+    add(deepConfirmBox, deepConfirmText, deepConfirmRow);
+
+    deepCleanBtn.connect('clicked', () => {
+        deepConfirmBox.visible = !deepConfirmBox.visible;
         scheduleFit?.();
-        armTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CONFIRM_MS, () => {
-            armTimerId = 0;
-            clearArm();
-            scheduleFit?.();
+    });
+    deepCancelBtn.connect('clicked', () => {
+        deepConfirmBox.visible = false;
+        scheduleFit?.();
+    });
+    deepGoBtn.connect('clicked', () => {
+        deepConfirmBox.visible = false;
+        launchUpdaterTerminal(['--cleanup-only', '--cleanup', 'deep'], 'AI Control — Deep Clean');
+    });
+
+    // Collapsed Aggressive Clean Drawer
+    const aggrDrawer = makeDrawer('Aggressive Clean', {
+        summary: 'Old kernels & scratch',
+        onToggle: () => scheduleFit?.(),
+    });
+    const aggrNote = wrapped(
+        'Also prunes old kernels (keeps 2 newest + running) and hidden migration scratch.',
+        'ac-opt-warn-note',
+        {x_expand: true}
+    );
+    const aggrRow = hbox('ac-actions-row', {x_expand: true});
+    const aggrRunBtn = new St.Button({
+        label: 'Confirm Aggressive Clean',
+        style_class: 'ac-button ac-button-armed',
+        can_focus: true,
+        x_expand: true,
+    });
+    aggrRunBtn.connect('clicked', () => {
+        aggrDrawer.setOpen(false);
+        launchUpdaterTerminal(
+            ['--cleanup-only', '--cleanup', 'aggressive', '--confirm-aggressive'],
+            'AI Control — Aggressive Clean'
+        );
+    });
+    aggrRow.add_child(aggrRunBtn);
+    add(aggrDrawer.body, aggrNote, aggrRow);
+
+    add(cleanCard, cleanHead, rowsBox, cleanActions, deepConfirmBox, aggrDrawer.box);
+    page.add_child(cleanCard);
+
+    // -------------------------------------------------------------------------
+    // Hardware Speed Command Runner (error-first + destroyed guard!)
+    // -------------------------------------------------------------------------
+    function showFeedback(text, isErr = false) {
+        if (destroyed)
+            return;
+        if (feedbackTimerId) {
+            GLib.source_remove(feedbackTimerId);
+            feedbackTimerId = 0;
+        }
+        feedbackLbl.text = clip(text, 140);
+        feedbackLbl.style_class = isErr ? 'ac-opt-feedback ac-opt-error' : 'ac-opt-feedback';
+        feedbackLbl.visible = true;
+        scheduleFit?.();
+        feedbackTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, isErr ? 8 : 5, () => {
+            feedbackTimerId = 0;
+            if (!destroyed)
+                feedbackLbl.visible = false;
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    btnSafe.connect('clicked', () => {
-        clearArm();
-        launchUpdaterTerminal(
-            ['--cleanup-only', '--cleanup', 'safe'],
-            'AI Control — Safe Cache & Trash Cleanup'
-        );
+    function setButtonsEnabled(en) {
+        toggleSpeedBtn.reactive = en;
+        boostBtn.reactive = en;
+        dropBtn.reactive = en;
+        trimBtn.reactive = en;
+        resetBtn.reactive = en;
+    }
+
+    async function runOptimize(action, fallbackMsg) {
+        if (busy || destroyed)
+            return;
+        busy = true;
+        setButtonsEnabled(false);
+        showFeedback(`Running ${action}…`, false);
+        try {
+            const res = await runHwCmd(['optimize', action]);
+            if (destroyed)
+                return;
+            if (res?.error || res?.ok === false) {
+                showFeedback(res?.error || `Failed to run ${action}`, true);
+            } else {
+                if (res?.sys_metrics)
+                    hwSnap = res;
+                renderHw();
+                showFeedback(res?.last_action_note || fallbackMsg, false);
+            }
+        } catch (e) {
+            if (!destroyed)
+                showFeedback(e?.message || `Failed to run ${action}`, true);
+        } finally {
+            busy = false;
+            if (!destroyed)
+                renderHw();
+        }
+    }
+
+    toggleSpeedBtn.connect('clicked', () => {
+        const isOpt = Boolean(hwSnap?.sys_metrics?.speed_optimized);
+        runOptimize(isOpt ? 'reset' : 'apply', isOpt ? 'Restored default kernel tuning.' : 'Low-Latency Mode enabled.');
     });
-    btnDeep.connect('clicked', () => armOrRun('deep'));
-    btnAggr.connect('clicked', () => armOrRun('aggressive'));
+    boostBtn.connect('clicked', () => runOptimize('boost', 'Quick Boost completed.'));
+    dropBtn.connect('clicked', () => runOptimize('drop-caches', 'Cleared clean memory caches.'));
+    trimBtn.connect('clicked', () => runOptimize('trim', 'SSD TRIM completed.'));
+    resetBtn.connect('clicked', () => runOptimize('reset', 'Restored default kernel tuning.'));
 
-    add(cleanBtns, btnSafe, btnDeep, btnAggr);
-    add(cleanSection, cleanHead, cleanCard, armNote, cleanBtns);
-
-    add(actor, heroCard, speedSection, cleanSection);
-
-    function updateUpdaterSnapshot(snap) {
-        const disk = extractDisk(snap);
-        if (disk && disk.rootTotal > 0) {
-            const usedPct = clamp((disk.rootUsed / disk.rootTotal) * 100, 0, 100);
-            const rLv = usedPct >= 90 ? 'bad' : usedPct >= 78 ? 'warn' : 'ok';
-            nvmeGauge.ring.setValue(usedPct);
-            nvmeGauge.ring.style_class = `ac-ring ac-ring-lg ac-level-${rLv}`;
-            nvmeGauge.stack.style_class = `ac-ring-stack ac-ring-lg-stack ac-level-${rLv}`;
-            nvmeGauge.pctLabel.text = `${Math.round(usedPct)}%`;
-            nvmeFreeLbl.text = `${fmtBytes(disk.rootAvail)} free of ${fmtBytes(disk.rootTotal)}`;
-        } else {
-            nvmeFreeLbl.text = 'NVMe stats pending scan…';
+    // -------------------------------------------------------------------------
+    // Render Functions (pure in-place updates!)
+    // -------------------------------------------------------------------------
+    function renderUpdater() {
+        const d = updSnap?.disk_after || updSnap?.disk_before;
+        const rTot = num(d?.root_total_bytes);
+        const rUsed = num(d?.root_used_bytes);
+        const rAvail = num(d?.root_avail_bytes);
+        if (rTot > 0 && Number.isFinite(rUsed)) {
+            const pct = Math.min(100, Math.max(0, (rUsed / rTot) * 100));
+            const lv = pctLevel(pct, 80, 92);
+            diskRing.ring.style_class = `ac-ring ac-ring-md ac-level-${lv}`;
+            diskRing.stack.style_class = `ac-ring-stack ac-ring-md-stack ac-level-${lv}`;
+            diskRing.ring.setValue(pct);
+            const pctStr = `${Math.round(pct)}%`;
+            diskRing.pctLabel.text = pctStr;
+            diskRing.pctLabel.style_class = pctStr.length >= 4 ? 'ac-ring-pct ac-ring-pct-wide' : 'ac-ring-pct';
+            diskFreeLbl.text = `${fmtBytes(rAvail)} free`;
+            diskSubLbl.text = `${fmtBytes(rUsed)} of ${fmtBytes(rTot)} used`;
         }
 
-        if (disk && disk.bootTotal > 0) {
-            const bPct = clamp((disk.bootUsed / disk.bootTotal) * 100, 0, 100);
-            const bLv = bPct >= 85 ? 'bad' : bPct >= 70 ? 'warn' : 'ok';
+        const bTot = num(d?.boot_total_bytes);
+        const bUsed = num(d?.boot_used_bytes);
+        if (bTot > 0 && Number.isFinite(bUsed)) {
+            const bPct = Math.min(100, Math.max(0, (bUsed / bTot) * 100));
+            bootBar.style_class = `ac-bar ac-level-${pctLevel(bPct, 75, 88)}`;
             bootBar.setValue(bPct);
-            bootBar.style_class = `ac-bar ac-level-${bLv}`;
-            bootVal.text = `${Math.round(bPct)}% · ${fmtBytes(disk.bootAvail)} free`;
-        } else {
-            bootVal.text = '—';
+            bootVal.text = `${fmtBytes(bUsed)} / ${fmtBytes(bTot)}`;
         }
 
-        const results = getResults(snap);
-        const byId = new Map(results.map(t => [t.id, t]));
-        const pendingSet = new Set(Array.isArray(snap?.pending) ? snap.pending : []);
+        const byId = new Map();
+        for (const r of (updSnap?.results || updSnap?.tasks || []))
+            byId.set(r.id, r);
 
         let totalEst = 0;
-        clearBox(cleanCard);
-        for (const rowDef of CLEANUP_ROWS) {
-            const t = byId.get(rowDef.id);
-            const est = Number(t?.estimated_reclaim_bytes ?? t?.estimated_bytes ?? 0);
-            const rec = Number(t?.reclaimed_bytes ?? 0);
-            const bytes = Math.max(est, rec);
+        let deepEst = 0;
+        for (const spec of CLEAN_ROWS) {
+            const entry = cleanRowMap.get(spec.id);
+            const r = byId.get(spec.id);
+            if (!r) {
+                entry.detLbl.text = 'Waiting for check…';
+                setChip(entry.chip, '—', 'idle');
+                continue;
+            }
+            const est = Number(r.estimated_reclaim_bytes || 0);
+            const rec = Number(r.reclaimed_bytes || 0);
+            const bytes = est > 0 ? est : rec;
             totalEst += est;
-            const lv = !t
-                ? 'idle'
-                : bytes >= 500 * 1024 * 1024
-                    ? 'warn'
-                    : statusLevel(t.status);
-            const chipText = !t
-                ? (pendingSet.has(rowDef.id) ? 'Scanning' : '—')
-                : bytes > 0
-                    ? fmtBytes(bytes)
-                    : (t.status === 'CLEANED' ? 'Cleaned' : 'Clean');
-            const detail = t?.notes?.[0]
-                ? clip(t.notes[0].replace(/^\[dry-run\]\s*/i, ''), 72)
-                : (t ? 'No reclaimable bloat detected' : 'Waiting for scan…');
+            if (spec.id === 'clean-deep')
+                deepEst = est;
 
-            const row = hbox(`ac-row ac-row-compact ac-level-${lv}`, {x_expand: true, y_align: ALIGN.CENTER});
-            const icon = new St.Icon({icon_name: rowDef.icon, style_class: 'ac-row-icon', y_align: ALIGN.CENTER});
-            const body = vbox('ac-row-text', {x_expand: true});
-            add(body, lbl(rowDef.title, 'ac-row-name'), lbl(detail, 'ac-row-detail'));
-            add(row, icon, body, makeChip(chipText, lv));
-            cleanCard.add_child(row);
+            const note = r.error ? clip(r.error, 64)
+                : (r.notes?.[0] ? clip(r.notes[0].replace(/^\[dry-run\]\s*/i, ''), 64) : 'Clean');
+            entry.detLbl.text = note;
+
+            if (r.status === 'FAILED') {
+                setChip(entry.chip, 'Failed', 'bad');
+            } else if (bytes > 0) {
+                const lv = bytes >= 1024 * 1024 * 1024 ? 'warn' : 'ok';
+                setChip(entry.chip, fmtBytes(bytes), lv);
+            } else {
+                setChip(entry.chip, 'Clean', 'ok');
+            }
         }
 
-        const pLv = totalEst >= 2 * 1024 * 1024 * 1024 ? 'warn' : 'ok';
-        reclaimPill.text = totalEst > 0 ? `${fmtBytes(totalEst)} cleanable` : 'Drive Clean';
-        reclaimPill.style_class = `ac-tag ac-level-${pLv}`;
-        cleanTotalAside.text = totalEst > 0 ? `${fmtBytes(totalEst)} reclaimable` : 'All clean';
+        cleanTotalLbl.text = totalEst > 0 ? `${fmtBytes(totalEst)} ready to free` : 'Already clean';
+        deepConfirmText.text = deepEst > 0
+            ? `Frees ~${fmtBytes(deepEst)} of stale build dirs & merged git worktrees.`
+            : 'Removes stale dev build dirs and verified merged git worktrees.';
     }
 
-    function updateHwSnapshot(hwSnap) {
-        const m = hwSnap?.sys_metrics || hwSnap?.system_perf || null;
-        if (!m) {
-            ramVal.text = 'Daemon offline';
-            vmVal.text = 'Start ai-controld for live tuning';
-            ioVal.text = '—';
-            speedStateChip.style_class = 'ac-chip ac-level-idle';
-            return;
-        }
+    function renderHw() {
+        const m = hwSnap?.sys_metrics;
+        const canAct = Boolean(hwSnap?.daemon_connected && !hwSnap?.read_only) && !busy;
 
-        // RAM & ZRAM bar
-        const total = num(m.mem_total_mib) || 0;
-        const used = num(m.mem_used_mib) || 0;
-        if (total > 0) {
-            const rPct = clamp((used / total) * 100, 0, 100);
-            const rLv = rPct >= 90 ? 'bad' : rPct >= 78 ? 'warn' : 'ok';
-            ramBar.setValue(rPct);
-            ramBar.style_class = `ac-bar ac-level-${rLv}`;
-            const zOrig = num(m.zram_orig_mib) || 0;
-            const zComp = num(m.zram_compr_mib) || 0;
-            const zTxt = zOrig > 1 && zComp > 0.1 ? ` · ZRAM ${(zOrig / zComp).toFixed(1)}×` : '';
-            ramVal.text = `${fmtGiB(used)} / ${fmtGiB(total)}${zTxt}`;
-        }
-
-        // PSI pressure
-        const pCpu = m.psi_cpu_some_avg10 ?? m.psi_cpu_avg10;
-        const pMem = m.psi_mem_some_avg10 ?? m.psi_mem_avg10;
-        const pIo = m.psi_io_some_avg10 ?? m.psi_io_avg10;
-        psiCpu.text = `CPU ${formatPsi(pCpu)}`;
-        psiMem.text = `MEM ${formatPsi(pMem)}`;
-        psiIo.text = `I/O ${formatPsi(pIo)}`;
-        const pLv = psiLevel(pCpu, pMem, pIo);
-        psiStrip.style_class = `ac-psi-strip ac-level-${pLv}`;
-
-        // Kernel VM + NVMe tuning telemetry
-        const swp = m.swappiness ?? m.vm_swappiness;
-        const vfs = m.vfs_cache_pressure ?? m.vm_vfs_cache_pressure;
-        const dbg = m.dirty_background_mib ?? (m.vm_dirty_background_bytes ? Math.round(m.vm_dirty_background_bytes / 1048576) : null);
-        const dirty = m.dirty_mib ?? (m.vm_dirty_bytes ? Math.round(m.vm_dirty_bytes / 1048576) : null);
-        const parts = [];
-        if (swp !== null && swp !== undefined)
-            parts.push(`swap ${swp}`);
-        if (vfs !== null && vfs !== undefined)
-            parts.push(`vfs ${vfs}`);
-        if (dbg && dirty)
-            parts.push(`dirty ${dbg}/${dirty}M`);
-        vmVal.text = parts.join(' · ') || '—';
-
-        const nvmes = Array.isArray(m.nvme_schedulers)
-            ? m.nvme_schedulers.map(n => `${n.device}:${n.scheduler}`).join(' ')
-            : '';
-        const load = Number.isFinite(num(m.load_avg_1m)) ? `load ${num(m.load_avg_1m).toFixed(2)}` : '';
-        ioVal.text = [nvmes, load].filter(Boolean).join(' · ') || '—';
-
-        const isOpt = Boolean(m.speed_optimized ?? m.optimized);
-        const ro = Boolean(hwSnap?.read_only || hwSnap?.daemon_connected === false);
-
-        const chipKids = speedStateChip.get_children();
-        const chipLabel = chipKids[1];
-        if (ro) {
-            speedStateChip.style_class = 'ac-chip ac-level-idle';
-            if (chipLabel)
-                chipLabel.text = 'Read-Only';
-        } else if (isOpt) {
-            speedStateChip.style_class = 'ac-chip ac-level-ok';
-            if (chipLabel)
-                chipLabel.text = 'Optimized';
-        } else {
-            speedStateChip.style_class = 'ac-chip ac-level-warn';
-            if (chipLabel)
-                chipLabel.text = 'Stock';
-        }
-
-        btnOptimize.label = isOpt ? 'Re-Apply Tune' : 'Optimize Speed';
-
-        const note = `${hwSnap?.last_action_note || ''}`;
-        const isOptNote = /\b(vm|nvme|trim|cache|boost|boot|tune|tuning|default|swappiness|journal)\b/i.test(note);
-        if (isOptNote && !hwBusy) {
-            speedFeedback.text = clip(note, 140);
-            speedFeedback.visible = true;
-        } else if (m.last_trim_result && !hwBusy && !lastActionMsg) {
-            speedFeedback.text = clip(`Last TRIM: ${m.last_trim_result}`, 140);
-            speedFeedback.visible = true;
-        }
-    }
-
-    function getBadgeLevel(updSnap, hwSnap) {
-        let lv = 'ok';
-        const disk = extractDisk(updSnap);
-        if (disk && disk.rootTotal > 0) {
-            const pct = (disk.rootUsed / disk.rootTotal) * 100;
-            if (pct >= 92)
-                lv = maxLevel(lv, 'bad');
-            else if (pct >= 82)
-                lv = maxLevel(lv, 'warn');
-        }
-        const m = hwSnap?.sys_metrics || hwSnap?.system_perf;
         if (m) {
-            const pLv = psiLevel(m.psi_cpu_some_avg10 ?? m.psi_cpu_avg10, m.psi_mem_some_avg10 ?? m.psi_mem_avg10, m.psi_io_some_avg10 ?? m.psi_io_avg10);
-            lv = maxLevel(lv, pLv);
+            const mTot = num(m.mem_total_mib);
+            const mUsed = num(m.mem_used_mib);
+            if (mTot > 0 && Number.isFinite(mUsed)) {
+                const pct = Math.min(100, Math.max(0, (mUsed / mTot) * 100));
+                ramBar.style_class = `ac-bar ac-level-${pctLevel(pct, 82, 93)}`;
+                ramBar.setValue(pct);
+                const sw = num(m.swap_used_mib) || 0;
+                ramVal.text = `${fmtGiB(mUsed)} / ${fmtGiB(mTot)}${sw > 0 ? ` · ${fmtGiB(sw)} swap` : ''}`;
+            }
+
+            const pCpu = num(m.psi_cpu_some_avg10) || 0;
+            const pMem = num(m.psi_mem_some_avg10) || 0;
+            const pIo = num(m.psi_io_some_avg10) || 0;
+            const peak = Math.max(pCpu, pMem, pIo);
+            if (peak >= 20) {
+                healthTag.text = 'High Load';
+                healthTag.style_class = 'ac-tag ac-level-bad';
+            } else if (peak >= 5) {
+                healthTag.text = 'Busy';
+                healthTag.style_class = 'ac-tag ac-level-warn';
+            } else {
+                healthTag.text = 'System Smooth';
+                healthTag.style_class = 'ac-tag ac-level-ok';
+            }
+
+            psiVal.text = `CPU ${pCpu.toFixed(1)}% · Mem ${pMem.toFixed(1)}% · Disk ${pIo.toFixed(1)}%`;
+            swapVal.text = `Swappiness ${m.swappiness ?? '—'} · Cache ${m.vfs_cache_pressure ?? '—'}`;
+            const scheds = (m.nvme_schedulers || []).map(s => `${s.device}: ${s.scheduler}`).join(', ');
+            nvmeVal.text = scheds || 'none';
+            thpVal.text = `THP ${m.thp_mode || 'madvise'}`;
+
+            const isOpt = Boolean(m.speed_optimized);
+            setChip(speedChip, isOpt ? 'Active' : 'Off', isOpt ? 'ok' : 'idle');
+            toggleSpeedBtn.label = isOpt ? 'Restore Defaults' : 'Enable Speed Tuning';
+            toggleSpeedBtn.style_class = isOpt ? 'ac-button' : 'ac-button ac-button-accent';
+        }
+        setButtonsEnabled(canAct);
+    }
+
+    function updateUpdaterSnapshot(snap) {
+        updSnap = snap;
+        renderUpdater();
+    }
+
+    function updateHwSnapshot(snap) {
+        hwSnap = snap;
+        renderHw();
+    }
+
+    function getBadgeLevel(uSnap, hSnap) {
+        let lv = 'ok';
+        const d = uSnap?.disk_after || uSnap?.disk_before;
+        const rTot = num(d?.root_total_bytes);
+        const rUsed = num(d?.root_used_bytes);
+        if (rTot > 0 && Number.isFinite(rUsed))
+            lv = maxLevel(lv, pctLevel((rUsed / rTot) * 100, 82, 92));
+
+        const est = (uSnap?.results || [])
+            .filter(r => typeof r.layer === 'string' && r.layer.startsWith('cleanup-'))
+            .reduce((acc, r) => acc + Number(r.estimated_reclaim_bytes || 0), 0);
+        if (est >= 5 * 1024 * 1024 * 1024)
+            lv = maxLevel(lv, 'warn');
+
+        const m = hSnap?.sys_metrics;
+        if (m) {
+            const peak = Math.max(
+                num(m.psi_cpu_some_avg10) || 0,
+                num(m.psi_mem_some_avg10) || 0,
+                num(m.psi_io_some_avg10) || 0
+            );
+            if (peak >= 20)
+                lv = maxLevel(lv, 'bad');
+            else if (peak >= 5)
+                lv = maxLevel(lv, 'warn');
         }
         return lv;
     }
 
     return {
-        actor,
+        actor: page,
         updateUpdaterSnapshot,
         updateHwSnapshot,
         getBadgeLevel,
         destroy() {
-            clearArm();
+            destroyed = true;
+            if (feedbackTimerId) {
+                GLib.source_remove(feedbackTimerId);
+                feedbackTimerId = 0;
+            }
         },
     };
 }

@@ -10,8 +10,30 @@ use crate::sys::{
 };
 use regex::Regex;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::LazyLock;
+
+fn cached_file_sha512_b64(ctx: &RunContext, path: &Path) -> std::io::Result<String> {
+    let meta = fs::metadata(path)?;
+    let key = format!("{}:{}:{}", meta.ino(), meta.mtime(), meta.len());
+    let cache_path = ctx.hp.cache.join("ai-control").join("signal-sha512.cache");
+    if let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Some((k, hash)) = raw.trim().split_once('\t')
+        && k == key
+        && !hash.is_empty()
+    {
+        return Ok(hash.to_string());
+    }
+    let hash = file_sha512_b64(path)?;
+    if ctx.args.stream || !ctx.dry_run {
+        if let Some(p) = cache_path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::write(&cache_path, format!("{key}\t{hash}\n"));
+    }
+    Ok(hash)
+}
 
 pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
     let appimage = ctx.hp.local_bin.join("signal-desktop.AppImage");
@@ -25,10 +47,10 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
         .with_note("not installed");
     }
 
-    // Fetch latest-linux.yml AND compute native SHA-512 of local AppImage concurrently!
+    // Fetch latest-linux.yml AND resolve (ino,mtime,size)-cached SHA-512 concurrently!
     let (man_res, sha_res) = io_join(
         || ctx.http.get_text(SIGNAL_FEED_URL, 20),
-        || file_sha512_b64(&appimage),
+        || cached_file_sha512_b64(ctx, &appimage),
     );
     let man_text = match man_res {
         Ok(t) => t,

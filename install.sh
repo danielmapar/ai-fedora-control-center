@@ -81,8 +81,9 @@ install_user() {
     local ext_dir="$HOME/.local/share/gnome-shell/extensions/$UUID"
     local app_dir="$HOME/.local/share/applications"
     local icon_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
+    local sym_icon_dir="$HOME/.local/share/icons/hicolor/symbolic/apps"
 
-    mkdir -p "$bin_dir" "$ext_dir/icons" "$app_dir" "$icon_dir" "$HOME/.cache/ai-control"
+    mkdir -p "$bin_dir" "$ext_dir/icons" "$app_dir" "$icon_dir" "$sym_icon_dir" "$HOME/.cache/ai-control"
 
     echo "==> Installing Rust binaries & unified CLI into $bin_dir..."
     install -m 0755 "$ROOT/target/release/ai-control-updater" "$bin_dir/ai-control-updater"
@@ -121,6 +122,9 @@ install_user() {
 
     echo "==> Installing Activities desktop app & icon..."
     install -m 0644 "$ROOT/app/${APP_ID}.svg" "$icon_dir/${APP_ID}.svg"
+    if [[ -f "$ROOT/app/${APP_ID}-symbolic.svg" ]]; then
+        install -m 0644 "$ROOT/app/${APP_ID}-symbolic.svg" "$sym_icon_dir/${APP_ID}-symbolic.svg"
+    fi
     sed "s|@BIN@|$bin_dir/ai-control|g" "$ROOT/app/${APP_ID}.desktop.in" > "$app_dir/${APP_ID}.desktop"
     chmod 0644 "$app_dir/${APP_ID}.desktop"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$app_dir" >/dev/null 2>&1 || true
@@ -172,7 +176,7 @@ install_daemon() {
     echo "==> Installing root hardware & optimization daemon (/usr/local/bin/ai-controld)..."
     # Stop existing daemons first so alienware_wmi can reload cleanly and binary upgrades safely
     systemctl stop ai-controld.service >/dev/null 2>&1 || true
-    for conflict in awccd.service ai-fan-control.service ai-system-hwmond.service; do
+    for conflict in awccd.service ai-fan-controld.service ai-fan-control.service ai-system-hwmond.service; do
         if systemctl list-unit-files "$conflict" >/dev/null 2>&1; then
             systemctl disable --now "$conflict" >/dev/null 2>&1 || true
         fi
@@ -213,10 +217,19 @@ install_daemon() {
 
     systemctl daemon-reload
     systemctl enable --now ai-controld.service
+    local ready=0
     for _ in $(seq 1 50); do
-        [[ -S /run/ai-control/daemon.sock ]] && break
+        if [[ -S /run/ai-control/daemon.sock ]] && systemctl is-active --quiet ai-controld.service; then
+            ready=1
+            break
+        fi
         sleep 0.1
     done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "Error: ai-controld.service failed to become active or create /run/ai-control/daemon.sock" >&2
+        journalctl -u ai-controld.service -n 25 --no-pager >&2 || true
+        exit 1
+    fi
     echo "==> ai-controld.service is active!"
 }
 

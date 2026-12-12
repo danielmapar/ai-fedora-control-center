@@ -1,9 +1,9 @@
 use crate::cleaner::{SafeCleaner, apparent_size_bytes, newest_mtime_age_days};
 use crate::ctx::RunContext;
-use crate::model::{CliArgs, CleanupTier, Status, fmt_bytes, ver_cmp};
+use crate::model::{CliArgs, CleanupTier, Status, fmt_bytes, rpmvercmp_evr, ver_cmp};
 use crate::paths::{HostPaths, build_canonical_env, build_protected_paths};
 use crate::sys::{
-    Console, HttpClient, InstanceLock, SudoSession, cleanup_owned_staging_dir,
+    Console, HttpClient, InstanceLock, SudoSession, cleanup_owned_staging_dir, run_cmd,
     verify_gpg_validsig_stdout,
 };
 use crate::tasks::ai_tools::select_rex_linux_artifact;
@@ -25,7 +25,10 @@ use tempfile::TempDir;
 
 fn make_test_ctx(home: &Path, cleanup: CleanupTier, dry_run: bool) -> RunContext {
     let hp = HostPaths::for_home(Some(home.to_path_buf()));
-    let env = build_canonical_env(&hp);
+    let mut env = build_canonical_env(&hp);
+    // Keep tests 100% hermetic: only system /usr/bin:/bin on PATH (never touch host uv/npm/etc.)
+    env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    env.insert("HOME".to_string(), hp.home.to_string_lossy().to_string());
     let console = Arc::new(Console::new(false, true, false, false, None).unwrap());
     let sudo = Arc::new(SudoSession::new(false));
     let cleaner = SafeCleaner::new(
@@ -385,4 +388,109 @@ fn test_parallel_apparent_size_and_mtime() {
     f2.write_all(&vec![b'y'; 8192]).unwrap();
     assert_eq!(apparent_size_bytes(td.path()), 4096 + 8192);
     assert!(newest_mtime_age_days(td.path()) < 0.01);
+}
+
+#[test]
+fn test_rpmvercmp_evr_semantics() {
+    use std::cmp::Ordering;
+    assert_eq!(rpmvercmp_evr("1.0-1.fc45", "1.0-2.fc45"), Ordering::Less);
+    assert_eq!(rpmvercmp_evr("1.0-1.fc45", "1.0-1.fc45"), Ordering::Equal);
+    assert_eq!(rpmvercmp_evr("1:1.0-1", "0:9.9-9"), Ordering::Greater);
+    assert_eq!(rpmvercmp_evr("1.0~rc1-1", "1.0-1"), Ordering::Less);
+    assert_eq!(rpmvercmp_evr("1.0^20260101-1", "1.0-1"), Ordering::Greater);
+    assert_eq!(rpmvercmp_evr("1.01-1", "1.1-1"), Ordering::Equal);
+    assert_eq!(rpmvercmp_evr("6.2.1-1.fc45", "6.2.0-1.fc45"), Ordering::Greater);
+}
+
+#[test]
+fn test_unresolved_var_tmp_git_worktree_kept_never_deleted() {
+    let td = TempDir::new().unwrap();
+    let home = fs::canonicalize(td.path()).unwrap();
+    let ctx = make_test_ctx(&home, CleanupTier::Safe, false);
+
+    let wt = ctx.hp.var_tmp.join("claude-orphan-wt");
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(wt.join(".git"), "gitdir: /nonexistent/repo/.git/worktrees/orphan\n").unwrap();
+    fs::write(wt.join("uncommitted.rs"), "fn important() {}\n").unwrap();
+
+    // Backdate mtime by 10 days using touch -d
+    let old_ts = "202001010000";
+    for p in [&wt.join(".git"), &wt.join("uncommitted.rs"), &wt] {
+        let _ = Command::new("touch").args(["-t", old_ts]).arg(p).status();
+    }
+
+    let res = task_cleanup_safe_caches_and_tmp(&ctx);
+    assert!(
+        wt.join("uncommitted.rs").is_file(),
+        "Unresolved /var/tmp worktree was deleted instead of kept!"
+    );
+    assert!(
+        res.notes.iter().any(|n| n.contains("Kept") && n.contains("claude-orphan-wt")),
+        "Expected keep-and-report note, got: {:?}",
+        res.notes
+    );
+}
+
+#[test]
+fn test_process_group_timeout_kills_grandchild() {
+    let t0 = std::time::Instant::now();
+    // Spawn a shell that forks a background `sleep 30` inheriting stdout/stderr pipes
+    let res = run_cmd(
+        &["sh", "-c", "sleep 30 & wait"],
+        1.2,
+        None,
+        None,
+        None,
+        None,
+        1.0,
+    );
+    assert_eq!(res.code, 124);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(4),
+        "run_cmd hung on grandchild holding pipe: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn test_newest_mtime_detects_deep_cargo_deps() {
+    let td = TempDir::new().unwrap();
+    let target = td.path().join("target");
+    let deps = target.join("debug").join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    let artifact = deps.join("libfoo.rlib");
+    fs::write(&artifact, b"fresh").unwrap();
+
+    // Backdate parent dirs `target/` and `target/debug/` to 2020 while keeping `deps/libfoo.rlib` fresh
+    for d in [&target, &target.join("debug"), &deps] {
+        let _ = Command::new("touch").args(["-t", "202001010000"]).arg(d).status();
+    }
+    assert!(
+        newest_mtime_age_days(&target) < 0.1,
+        "Expected deep deps/ mtime to mark target/ fresh, got {} days",
+        newest_mtime_age_days(&target)
+    );
+}
+
+#[test]
+fn test_clean_deep_zero_bytes_deferred_is_up_to_date() {
+    let td = TempDir::new().unwrap();
+    let home = fs::canonicalize(td.path()).unwrap();
+    let ctx = make_test_ctx(&home, CleanupTier::Deep, true);
+    let recent_target = ctx
+        .hp
+        .antigravity_brain
+        .join("conv-123")
+        .join("scratch")
+        .join("target");
+    fs::create_dir_all(&recent_target).unwrap();
+    fs::write(recent_target.join("a.bin"), b"1234").unwrap();
+
+    let res = task_cleanup_deep_builds_and_worktrees(&ctx);
+    assert_eq!(
+        res.status,
+        Status::UpToDate,
+        "Deferred recent scratch with 0 reclaimable bytes must not report Available: {:?}",
+        res
+    );
 }

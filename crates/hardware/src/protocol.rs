@@ -3,7 +3,21 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/ai-control/daemon.sock";
 pub const DEFAULT_CONFIG_PATH: &str = "/var/lib/ai-control/config.json";
+pub const DEFAULT_SAFE_MODE_FILE: &str = "/etc/ai-control-safe";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Hard boot-safety and responsiveness invariants for Thermal Guard & power setters.
+/// Prevents CPU/GPU starvation (e.g., 6W / 12% P-State lockups) under any config or sensor state.
+pub const MIN_TEMP_CAP_C: u8 = 60;
+pub const MAX_TEMP_CAP_C: u8 = 95;
+pub const IDLE_CAP_MARGIN_C: f32 = 5.0;
+pub const MIN_SAFE_CPU_PL1_W: u32 = 30;
+pub const MIN_SAFE_CPU_PL2_W: u32 = 45;
+pub const MIN_SAFE_MAX_PERF_PCT: u8 = 45;
+pub const MIN_SAFE_GPU_LIMIT_W: u32 = 80;
+pub const MIN_SAFE_PL1_WINDOW_US: u64 = 2_000_000;
+pub const BOOT_GRACE_SECS: u64 = 90;
+pub const GUARD_WATCHDOG_SECS: u64 = 120;
 
 /// Control mode for a single independent fan channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -200,7 +214,7 @@ pub struct LightsConfig {
 }
 
 fn default_color1() -> String {
-    "00bfff".to_string()
+    "00d4ff".to_string()
 }
 fn default_color2() -> String {
     "8e5cf6".to_string()
@@ -289,6 +303,8 @@ pub struct PowerConfig {
     pub tcc_offset_c: Option<u8>,
     #[serde(default)]
     pub max_temp_c: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temp_boot_id: Option<String>,
 }
 
 /// Root persistent daemon configuration (`/var/lib/ai-control/config.json`).
@@ -357,6 +373,8 @@ pub struct PowerTelemetry {
     pub hwp_dynamic_boost: Option<bool>,
     pub tcc_offset_c: Option<u8>,
     pub tcc_ceiling_c: Option<u8>,
+    #[serde(default)]
+    pub tcc_writable: bool,
     pub gpu_name: Option<String>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_watts_live: Option<f32>,
@@ -441,6 +459,14 @@ pub struct Snapshot {
     pub conflicts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_action_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action_domain: Option<String>,
+    #[serde(default = "default_true")]
+    pub last_action_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_error: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub faults: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

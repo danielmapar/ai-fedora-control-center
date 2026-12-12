@@ -152,7 +152,7 @@ def wrap_report(results, pending=None, reboot=False, disk=None):
     d = disk or make_disk()
     return {
         "schema_version": 1,
-        "script_version": "2.1.0",
+        "script_version": "2.2.0",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "generated_at": now,
         "host": "alienware-x17-r2",
@@ -238,7 +238,7 @@ def main():
         "timestamp_ms": int(time.time() * 1000),
         "daemon_connected": True,
         "read_only": False,
-        "version": "1.2.0",
+        "version": "1.3.0",
         "model": "Alienware x17 R2",
         "fan_control_available": True,
         "cpu_temp_c": 62.0,
@@ -276,6 +276,7 @@ def main():
             "hwp_dynamic_boost": False,
             "tcc_offset_c": 0,
             "tcc_ceiling_c": 100,
+            "tcc_writable": False,
             "gpu_name": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
             "gpu_temp_c": 46.0,
             "gpu_watts_live": 24.2,

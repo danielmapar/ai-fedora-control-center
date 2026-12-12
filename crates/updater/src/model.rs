@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCRIPT_VERSION: &str = "2.1.0";
+pub const SCRIPT_VERSION: &str = "2.2.0";
 pub const SCHEMA_VERSION: u32 = 1;
 
 // Exit codes (deterministic contract matching update.py)
@@ -33,7 +33,7 @@ pub const REX_RUNE_LATEST_JSON_URL: &str =
 pub const AWS_CLI_ZIP_URL: &str = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip";
 pub const EGO_INFO_URL: &str = "https://extensions.gnome.org/extension-info/";
 
-pub const USER_AGENT: &str = "ai-control-updater/2.1.0 (+https://localhost)";
+pub const USER_AGENT: &str = "ai-control-updater/2.2.0 (+https://localhost)";
 
 pub const DOWNLOADS_INSTALLER_EXTS: &[&str] = &["rpm", "deb", "appimage", "iso"];
 pub const PROTECTED_CONTAINER_NAMES: &[&str] = &["mt-local-pg", "mt-local-cognito"];
@@ -391,4 +391,138 @@ pub fn ver_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     ta.resize(n, 0);
     tb.resize(n, 0);
     ta.cmp(&tb)
+}
+
+/// Pure-Rust implementation of RPM's `rpmvercmp` (EVR: `[epoch:]version[-release]`,
+/// supporting tilde `~` pre-releases, caret `^` post-releases, numeric > alpha segments,
+/// and exact leading-zero stripping without spawning `rpmdev-vercmp`).
+pub fn rpmvercmp_evr(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split_evr(s: &str) -> (u64, &str, &str) {
+        let s = s.trim();
+        let (epoch, rest) = if let Some((ep, r)) = s.split_once(':')
+            && !ep.is_empty()
+            && ep.bytes().all(|b| b.is_ascii_digit())
+        {
+            (ep.parse::<u64>().unwrap_or(0), r)
+        } else {
+            (0, s)
+        };
+        let (ver, rel) = rest.split_once('-').unwrap_or((rest, ""));
+        (epoch, ver, rel)
+    }
+
+    fn cmp_part(a: &str, b: &str) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+
+        while ia < ab.len() || ib < bb.len() {
+            while ia < ab.len() && !ab[ia].is_ascii_alphanumeric() && ab[ia] != b'~' && ab[ia] != b'^' {
+                ia += 1;
+            }
+            while ib < bb.len() && !bb[ib].is_ascii_alphanumeric() && bb[ib] != b'~' && bb[ib] != b'^' {
+                ib += 1;
+            }
+
+            // Tilde sorts older than everything (even end-of-string)
+            let a_tilde = ia < ab.len() && ab[ia] == b'~';
+            let b_tilde = ib < bb.len() && bb[ib] == b'~';
+            if a_tilde || b_tilde {
+                if !a_tilde {
+                    return Ordering::Greater;
+                }
+                if !b_tilde {
+                    return Ordering::Less;
+                }
+                ia += 1;
+                ib += 1;
+                continue;
+            }
+
+            // Caret sorts newer than end-of-string, older than other chars
+            let a_caret = ia < ab.len() && ab[ia] == b'^';
+            let b_caret = ib < bb.len() && bb[ib] == b'^';
+            if a_caret || b_caret {
+                if ia >= ab.len() {
+                    return Ordering::Less;
+                }
+                if ib >= bb.len() {
+                    return Ordering::Greater;
+                }
+                if !a_caret {
+                    return Ordering::Greater;
+                }
+                if !b_caret {
+                    return Ordering::Less;
+                }
+                ia += 1;
+                ib += 1;
+                continue;
+            }
+
+            if ia >= ab.len() || ib >= bb.len() {
+                break;
+            }
+
+            let is_num = ab[ia].is_ascii_digit();
+            let a_start = ia;
+            let b_start = ib;
+            if is_num {
+                while ia < ab.len() && ab[ia].is_ascii_digit() {
+                    ia += 1;
+                }
+                while ib < bb.len() && bb[ib].is_ascii_digit() {
+                    ib += 1;
+                }
+            } else {
+                while ia < ab.len() && ab[ia].is_ascii_alphabetic() {
+                    ia += 1;
+                }
+                while ib < bb.len() && bb[ib].is_ascii_alphabetic() {
+                    ib += 1;
+                }
+            }
+
+            if ib == b_start {
+                // One segment is numeric and the other is alphabetic: numeric wins
+                return if is_num { Ordering::Greater } else { Ordering::Less };
+            }
+
+            if is_num {
+                let mut sa = &ab[a_start..ia];
+                let mut sb = &bb[b_start..ib];
+                while sa.len() > 1 && sa[0] == b'0' {
+                    sa = &sa[1..];
+                }
+                while sb.len() > 1 && sb[0] == b'0' {
+                    sb = &sb[1..];
+                }
+                match sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            } else {
+                match ab[a_start..ia].cmp(&bb[b_start..ib]) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+        }
+
+        if ia >= ab.len() && ib >= bb.len() {
+            Ordering::Equal
+        } else if ia < ab.len() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    }
+
+    let (ea, va, ra) = split_evr(a);
+    let (eb, vb, rb) = split_evr(b);
+    ea.cmp(&eb)
+        .then_with(|| cmp_part(va, vb))
+        .then_with(|| cmp_part(ra, rb))
 }

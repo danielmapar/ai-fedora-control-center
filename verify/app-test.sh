@@ -65,6 +65,11 @@ check "$rc" 0 "update exits 0"
 check "$(cat "$FAKE/updater")" "UPDATER --cleanup safe --no-sudo" "update forwards args"
 
 reset
+"$APP" update --cleanup deep --no-sudo; rc=$?
+check "$rc" 0 "update with explicit --cleanup exits 0"
+check "$(cat "$FAKE/updater")" "UPDATER --cleanup deep --no-sudo" "update does not duplicate --cleanup"
+
+reset
 "$APP" sync; rc=$?
 check "$rc" 0 "sync exits 0"
 check "$(cat "$FAKE/updater")" "UPDATER --only git-repos,ai-skills --cleanup none" "sync targets repos+skills"
@@ -83,6 +88,11 @@ for sub in "status --json" "fan 1 max" "temp-cap 70" "uncap" "light cyan" "optim
     check "$(cat "$FAKE/hw")" "HW $sub" "hw '$sub' forwarded to ai-control-hw"
 done
 
+reset
+"$APP" lights cyan; rc=$?
+check "$rc" 0 "hw 'lights cyan' alias exits 0"
+check "$(cat "$FAKE/hw")" "HW light cyan" "hw 'lights' normalized to 'light'"
+
 # 6. --terminal launches ghostty safely
 reset
 "$APP" --terminal update --cleanup deep; rc=$?
@@ -100,15 +110,16 @@ check "$rc" 2 "unknown command exits 2"
 sed "s|@BIN@|$T/bin/ai-control|g" "$REPO/app/io.github.danielmapar.AiControl.desktop.in" > "$T/io.github.danielmapar.AiControl.desktop"
 check "$(desktop-file-validate "$T/io.github.danielmapar.AiControl.desktop" 2>&1)" "" "desktop entry: zero warnings"
 
-# 9. SVG well-formed XML checks
+# 9. SVG well-formed XML checks (and zero rgba() attributes for strict librsvg compatibility)
 for svg in \
     "$REPO/app/io.github.danielmapar.AiControl.svg" \
+    "$REPO/app/io.github.danielmapar.AiControl-symbolic.svg" \
     "$REPO/extension/ai-control@danielmapar/icons/ai-control-symbolic.svg" \
     "$REPO/extension/ai-control@danielmapar/icons/updates-tab-symbolic.svg" \
     "$REPO/extension/ai-control@danielmapar/icons/hardware-tab-symbolic.svg" \
     "$REPO/extension/ai-control@danielmapar/icons/optimize-tab-symbolic.svg"
 do
-    check "$(python3 -I -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1]); print("ok")' "$svg")" ok "SVG valid: $(basename "$svg")"
+    check "$(python3 -I -c 'import sys, xml.dom.minidom as m; p=sys.argv[1]; m.parse(p); assert "rgba(" not in open(p).read(); print("ok")' "$svg")" ok "SVG valid & rgba-free: $(basename "$svg")"
 done
 
 echo "app: $pass passed, $fail failed"

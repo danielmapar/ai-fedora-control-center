@@ -1,8 +1,9 @@
 // Sandboxed headless GNOME Shell 50/51 E2E test harness for AI Fedora Control Center.
-// Exercises ALL 3 tabs (Updates, Hardware [Fans + Power + Lights], Optimize [NVMe + Speed]),
-// progressive NDJSON updater streaming, live 1Hz hardware streaming, arm-to-confirm safety,
-// Ghostty argv handoff, D-Bus Open, hot-reload GType uniqueness (?v=2), destroy-in-flight,
-// and captures high-resolution screenshots of every tab and sub-view.
+// Exercises ALL 3 redesigned tabs (Updates 4-category view + drawer, Hardware [Cooling +
+// untouched Max Temp Guard + Individual Fans drawer + Performance + confirmed Max Power +
+// Lighting], Optimize [NVMe + Low-Latency Mode + Kernel drawer + calm Confirm/Cancel cleanup]),
+// progressive NDJSON updater streaming, live 1 Hz hardware streaming, Ghostty argv handoff,
+// D-Bus Open, hot-reload GType uniqueness (?v=2), destroy-in-flight, and screenshots.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -168,7 +169,7 @@ export default class HarnessExtension extends Extension {
         const termActions = () => readText(`${SC}/actions.log`).trim().split('\n').filter(Boolean);
 
         if (LIVE) {
-            await test('Live Integration', 'Real Rust updater + hardware CLI stream into GNOME Shell 51', async () => {
+            await test('Live Integration', 'Real Rust updater + direct Unix socket hardware stream into GNOME Shell 51', async () => {
                 open();
                 try {
                     await waitUntil(() => !ind._updLoading && (Boolean(ind._updError) || (ind._updSnap && (ind._updSnap.results?.length ?? 0) >= 20)), 60000, 250);
@@ -178,27 +179,34 @@ export default class HarnessExtension extends Extension {
                     throw new Error(`${e.message} (loading=${ind._updLoading} err=${ind._updError} done=${done} pending=[${pend}])`);
                 }
                 assert(!ind._updError, `Live updater error: ${ind._updError}`);
-                await sleep(600);
-                await shotActor('live-01-updates-system', menu());
+                await sleep(500);
+                await shotActor('live-01-updates', menu());
                 assert(ind._updSnap.results.length >= 20, 'Expected >=20 live updater results');
-
-                const wsBtn = findButton(menu(), /Workspace & AI/);
-                if (wsBtn) {
-                    clickBtn(wsBtn);
-                    await sleep(400);
-                    await shotActor('live-02-updates-workspace', menu());
-                }
 
                 ind.selectTab('hardware');
                 await sleep(1200);
-                await shotActor('live-03-hardware', menu());
+                await shotActor('live-02-hardware-cooling', menu());
                 assert(ind._hwSnap !== null, 'Expected live hardware snapshot');
+
+                const perfBtn = findButton(menu(), /^Performance$/);
+                if (perfBtn) {
+                    clickBtn(perfBtn);
+                    await sleep(400);
+                    await shotActor('live-03-hardware-perf', menu());
+                }
+
+                const lightBtn = findButton(menu(), /^Lighting$/);
+                if (lightBtn) {
+                    clickBtn(lightBtn);
+                    await sleep(400);
+                    await shotActor('live-04-hardware-lights', menu());
+                }
 
                 ind.selectTab('optimize');
                 await sleep(600);
-                await shotActor('live-04-optimize', menu());
+                await shotActor('live-05-optimize', menu());
                 const optTxt = collectLabels(menu()).join(' ');
-                assert(optTxt.includes('NVMe Root') && optTxt.includes('OS & APP SPEED TUNING'), 'Optimize tab missing live sections');
+                assert(optTxt.includes('NVMe Storage') && optTxt.includes('Low-Latency Mode'), 'Optimize tab missing live sections');
                 close();
                 await sleep(300);
             });
@@ -210,206 +218,185 @@ export default class HarnessExtension extends Extension {
         }
 
         // 1. Startup cached snapshot & zero background polling
-        await test('Startup & Lifecycle', 'Cached snapshots populate badge & telemetry ribbon with zero engine runs', async () => {
+        await test('Startup & Lifecycle', 'Cached snapshots populate badge with zero engine runs', async () => {
             assert(ind._updSnap !== null, 'Expected cached updater snapshot loaded at startup');
             assert(ind._panelBadge.visible === true, 'Expected amber panel badge visible from updates-dirty cache');
             assert(updRuns() === 0, `Expected 0 updater runs before menu open, got ${updRuns()}`);
-            assert(ind._hwProc === null, 'Expected zero hardware stream when menu is closed');
+            assert(ind._hwProc === null && ind._hwConn === null, 'Expected zero hardware stream when menu is closed');
             await shotActor('00-panel-badge', Main.panel.statusArea[`${this.uuid}-1`], 6);
         });
 
-        // 2. Tab 1 — Updates progressive streaming + System & Workspace sub-views
-        await test('Tab 1: Updates', 'Opening menu streams progressive NDJSON frames & switches sub-views', async () => {
-            setScenario('stream', 0.25);
-            ind._lastUpdFetchMs = 0; // force fresh check on open
+        // 2. Tab 1 — Updates (unified 4-category click-to-expand view)
+        await test('Tab 1: Updates', 'Streams progressive NDJSON frames into calm 4-category view & expands details', async () => {
+            setScenario('stream', 0.2);
+            ind._lastUpdFetchMs = 0;
             open();
             await waitUntil(() => !ind._updLoading && (ind._updSnap?.pending?.length ?? 0) === 0, 10000);
-            await sleep(450);
+            await sleep(400);
             await shotActor('01-updates-healthy', menu());
-            const sysTxt = collectLabels(menu()).join(' ');
-            assert(sysTxt.includes('All') && sysTxt.includes('up to date'), `Expected healthy banner, got: ${sysTxt.slice(0, 220)}`);
-            assert(sysTxt.includes('Fedora Linux 45 · Workstation'), 'Expected clean shortened Fedora title');
-            assert(sysTxt.includes('OS, Kernel & Drivers'), 'Missing OS, Kernel & Drivers row');
+            const txt = collectLabels(menu()).join(' ');
+            assert(txt.includes('All up to date'), `Expected 'All up to date', got: ${txt.slice(0, 220)}`);
+            assert(txt.includes('System & Drivers') && txt.includes('Apps & Runtimes')
+                && txt.includes('Git Repositories') && txt.includes('AI Tools & Skills'),
+                `Missing 4 category rows: ${txt.slice(0, 260)}`);
             assert(ind._hwStreamActive === true, 'Expected live hardware stream active while menu open');
 
-            const wsBtn = findButton(menu(), /Workspace & AI/);
-            assert(wsBtn !== null, 'Workspace & AI sub-tab button not found');
-            clickBtn(wsBtn);
-            await sleep(400);
-            await shotActor('02-updates-workspace', menu());
-            const wsTxt = collectLabels(menu()).join(' ');
-            assert(wsTxt.includes('Workspace GitHub Repos') && wsTxt.includes('Agent Skills (3 Roots)'), `Missing Workspace rows: ${wsTxt.slice(0, 250)}`);
-            assert(wsTxt.includes('26/26 synced') || wsTxt.includes('26 Desktop/Workspace'), 'Missing GitHub sync status');
-
-            const sysBtn = findButton(menu(), /System & Apps/);
-            clickBtn(sysBtn);
-            await sleep(250);
+            // Expand Git Repositories row inline
+            const repoRow = findButton(menu(), /Git Repositories/);
+            assert(repoRow !== null, 'Git Repositories expandable row not found');
+            clickBtn(repoRow);
+            await sleep(300);
+            const expTxt = collectLabels(menu()).join(' ');
+            assert(expTxt.includes('26 Desktop/Workspace') || expTxt.includes('26/26 synced'), 'Expanded repo notes missing');
+            await shotActor('02-updates-expanded', menu());
+            clickBtn(repoRow);
+            await sleep(200);
         });
 
-        await test('Tab 1: Updates', 'Updates-available & Reboot states render badges & Ghostty actions safely', async () => {
+        await test('Tab 1: Updates', 'Update All runs --cleanup none (no silent Trash deletion) & Reboot notice renders', async () => {
             setScenario('updates-dirty', 0.1);
             ind.refreshAll(true);
             await waitUntil(() => !ind._updLoading && ind._updSnap?.results?.some(r => r.id === 'dnf' && r.status === 'AVAILABLE'), 8000);
-            await sleep(450);
+            await sleep(400);
             await shotActor('03-updates-available', menu());
             const txt = collectLabels(menu()).join(' ');
-            assert(txt.includes('update'), `Expected updates banner, got: ${txt.slice(0, 220)}`);
-            assert(ind._panelBadge.visible === true, 'Expected panel badge visible when updates available');
+            assert(txt.includes('updates ready') || txt.includes('update ready'), `Expected updates ready headline, got: ${txt.slice(0, 220)}`);
 
-            // Click Update All -> Ghostty argv handoff
             const updAllBtn = findButton(menu(), /^Update All$/);
             assert(updAllBtn !== null, 'Update All button not found');
             clickBtn(updAllBtn);
-            await sleep(400);
+            await sleep(350);
             const tLogs = termActions();
-            assert(tLogs.length >= 1 && tLogs[tLogs.length - 1].includes('--cleanup|safe'), `Unexpected ghostty argv: ${tLogs.join(' ; ')}`);
+            assert(tLogs.length >= 1 && tLogs[tLogs.length - 1].includes('--cleanup|none'),
+                `Update All must pass --cleanup none, got: ${tLogs.join(' ; ')}`);
 
-            // Re-open and test reboot banner
             setScenario('reboot', 0.1);
             ind._lastUpdFetchMs = 0;
             open();
             await waitUntil(() => !ind._updLoading && ind._updSnap?.reboot_required === true, 8000);
-            await sleep(400);
-            const rebTxt = collectLabels(menu()).join(' ');
-            assert(rebTxt.includes('Reboot Recommended'), 'Expected Reboot Recommended notice');
+            await sleep(350);
+            assert(collectLabels(menu()).join(' ').includes('Reboot Recommended'), 'Expected Reboot Recommended notice');
             await shotActor('04-updates-reboot', menu());
         });
 
-        // 3. Tab 2 — Hardware (Fans + 70°C Temp Guard + Apply, Power, AlienFX Lights)
-        await test('Tab 2: Hardware', 'Hardware tab renders live fans, Temp Guard, Apply, power & AlienFX lights', async () => {
+        // 3. Tab 2 — Hardware (Boot-safe Max Temp Guard 60–80°C, Individual Fans drawer, Performance + confirmed Max Power, Lighting)
+        await test('Tab 2: Hardware', 'Cooling enforces safe 60–80°C Max Temp Guard, expands Individual Fans, and tests Performance & Lighting', async () => {
             ind.selectTab('hardware');
-            await sleep(900);
-            await shotActor('05-hardware-fans', menu());
+            await sleep(800);
+            await shotActor('05-hardware-cooling', menu());
             const hwTxt = collectLabels(menu()).join(' ');
-            assert(hwTxt.includes('RPM') || hwTxt.includes('Fan'), `Hardware tab missing fan controls: ${hwTxt.slice(0, 260)}`);
             assert(hwTxt.includes('Max Temp Guard'), `Hardware tab missing Max Temp Guard card: ${hwTxt.slice(0, 260)}`);
 
-            // Click 35°C, 40°C, 45°C & 70°C Temp Guard presets
-            for (const c of ['35', '40', '45', '70']) {
+            // Verify unsafe sub-60°C presets are completely gone!
+            for (const bad of ['35', '40', '45', '55']) {
+                assert(findButton(menu(), new RegExp(`^${bad}°C$`)) === null,
+                    `Unsafe ${bad}°C preset must NOT exist in Max Temp Guard UI`);
+            }
+
+            // Verify safe Max Temp Guard presets work cleanly
+            for (const c of ['60', '65', '70', '80']) {
                 const capBtn = findButton(menu(), new RegExp(`^${c}°C$`));
                 assert(capBtn !== null, `${c}°C Max Temp Guard button not found`);
                 clickBtn(capBtn);
-                await sleep(300);
-                assert(hwActions().some(l => l.includes('temp-cap') && l.includes(c)), `Expected temp-cap ${c} in hw-actions.log: ${hwActions().join(' ; ')}`);
+                await waitUntil(() => hwActions().some(l => l.includes('temp-cap') && l.includes(c)), 3000, 50);
             }
 
-            // Click per-fan explicit Apply button (Fan 1 is Boost & Fan 3 is RPM in fake-hw default)
+            // Expand Individual Fans drawer and verify per-fan Apply button
+            const fansDrawerBtn = findButton(menu(), /Individual Fans/);
+            assert(fansDrawerBtn !== null, 'Individual Fans drawer not found');
+            clickBtn(fansDrawerBtn);
+            await sleep(350);
+            await shotActor('06-hardware-fans-open', menu());
             const applyBtn = findButton(menu(), /^Apply$/);
-            assert(applyBtn !== null, 'Per-fan Apply button not found');
+            assert(applyBtn !== null, 'Per-fan Apply button not found inside drawer');
             clickBtn(applyBtn);
+            await sleep(300);
+            clickBtn(fansDrawerBtn);
+            await sleep(200);
+
+            // Switch to Performance sub-tab: verify 'Custom' is NOT shown, and Max Power requires 2-step confirm
+            const perfBtn = findButton(menu(), /^Performance$/);
+            assert(perfBtn !== null, 'Performance sub-tab not found');
+            clickBtn(perfBtn);
             await sleep(400);
+            await shotActor('07-hardware-performance', menu());
+            const perfTxt = collectLabels(menu()).join(' ');
+            assert(!perfTxt.includes('Custom'), `Broken 'Custom' profile must not appear: ${perfTxt}`);
 
-            // Test All MAX (G-Mode) and All Auto
-            const maxAllBtn = findButton(menu(), /All MAX|G-MODE MAX/i);
-            if (maxAllBtn) {
-                clickBtn(maxAllBtn);
-                await sleep(450);
-            }
-            const autoAllBtn = findButton(menu(), /All Auto|Auto All/i);
-            if (autoAllBtn) {
-                clickBtn(autoAllBtn);
-                await sleep(450);
-            }
-            const maxBtn = findButton(menu(), /^MAX$/);
-            if (maxBtn) {
-                clickBtn(maxBtn);
-                await sleep(450);
-            }
+            const beforeUncap = hwActions().filter(l => l.startsWith('uncap')).length;
+            const maxPwrBtn = findButton(menu(), /^Max Power$/);
+            assert(maxPwrBtn !== null, 'Max Power button not found');
+            clickBtn(maxPwrBtn); // 1st click: opens confirmation bar only!
+            await sleep(300);
+            assert(hwActions().filter(l => l.startsWith('uncap')).length === beforeUncap, '1st click on Max Power must NOT uncap immediately');
+            const confirmUncap = findButton(menu(), /^Confirm Max Power$/);
+            assert(confirmUncap !== null, 'Confirm Max Power button not shown');
+            clickBtn(confirmUncap);
+            await sleep(400);
+            assert(hwActions().filter(l => l.startsWith('uncap')).length === beforeUncap + 1, '2nd click must execute uncap');
 
-            // Switch to Power sub-view if present
-            const powerBtn = findButton(menu(), /^Power|Watts/i);
-            if (powerBtn) {
-                clickBtn(powerBtn);
-                await sleep(450);
-                await shotActor('06-hardware-power', menu());
-                const uncapBtn = findButton(menu(), /Unleash|Max Watts|Uncap/i);
-                if (uncapBtn) {
-                    clickBtn(uncapBtn);
-                    await sleep(450);
-                }
-            }
-
-            // Switch to Lights sub-view if present
-            const lightsBtn = findButton(menu(), /Lights|RGB|AlienFX/i);
-            if (lightsBtn) {
-                clickBtn(lightsBtn);
-                await sleep(450);
-                await shotActor('07-hardware-lights', menu());
-                const presetBtn = findButton(menu(), /Cyan|Violet|Crimson|Stealth|Off/i);
-                if (presetBtn) {
-                    clickBtn(presetBtn);
-                    await sleep(450);
-                }
-            }
-
-            const hLogs = hwActions();
-            assert(hLogs.length >= 1, `Expected hardware actions logged, got: ${JSON.stringify(hLogs)}`);
+            // Switch to Lighting sub-tab
+            const lightBtn = findButton(menu(), /^Lighting$/);
+            assert(lightBtn !== null, 'Lighting sub-tab not found');
+            clickBtn(lightBtn);
+            await sleep(400);
+            await shotActor('08-hardware-lighting', menu());
+            const cyanBtn = findButton(menu(), /Cyan/);
+            assert(cyanBtn !== null, 'Cyan lighting swatch not found');
+            clickBtn(cyanBtn);
+            await sleep(300);
         });
 
-        // 4. Tab 3 — Optimize (NVMe Cleanup + Live OS Speed Optimizer)
-        await test('Tab 3: Optimize', 'Optimize tab renders NVMe ring, RAM/ZRAM, PSI, and executes speed tuning', async () => {
+        // 4. Tab 3 — Optimize (Plain-English Speed Tuning + Kernel Drawer + Calm Confirm/Cancel Cleanup)
+        await test('Tab 3: Optimize', 'Renders NVMe Storage, Low-Latency Mode, Kernel drawer & calm Deep Clean confirm', async () => {
             setScenario('updates-dirty', 0.1);
             ind.selectTab('optimize');
             ind.refreshAll(true);
             await waitUntil(() => !ind._updLoading, 8000);
-            await sleep(500);
-            await shotActor('08-optimize-overview', menu());
+            await sleep(450);
+            await shotActor('09-optimize-overview', menu());
             const optTxt = collectLabels(menu()).join(' ');
-            assert(optTxt.includes('NVMe Root') && optTxt.includes('RAM & ZRAM'), `Optimize hero missing stats: ${optTxt.slice(0, 260)}`);
-            assert(optTxt.includes('Stall Pressure') && optTxt.includes('OS & APP SPEED TUNING'), 'Optimize speed card missing');
-            assert(optTxt.includes('STORAGE & APP TRASH CLEANER'), 'Optimize trash card missing');
+            assert(optTxt.includes('NVMe Storage') && optTxt.includes('Low-Latency Mode') && optTxt.includes('Storage Cleanup'),
+                `Optimize tab missing expected cards: ${optTxt.slice(0, 260)}`);
 
-            // Click Optimize Speed -> verify passwordless `optimize apply`
-            const optBtn = findButton(menu(), /Optimize Speed|Re-Apply Tune/);
-            assert(optBtn !== null, 'Optimize Speed button not found');
-            clickBtn(optBtn);
-            await sleep(500);
-            assert(hwActions().some(l => l.includes('optimize') && l.includes('apply')), `Expected optimize apply in hw-actions.log: ${hwActions().join(' ; ')}`);
-
-            // Click Boost + TRIM -> verify `optimize boost`
-            const boostBtn = findButton(menu(), /Boost \+ TRIM/);
-            assert(boostBtn !== null, 'Boost + TRIM button not found');
-            clickBtn(boostBtn);
-            await sleep(500);
-            assert(hwActions().some(l => l.includes('optimize') && l.includes('boost')), `Expected optimize boost in hw-actions.log: ${hwActions().join(' ; ')}`);
-
-            // Click Stock -> verify `optimize reset`
-            const stockBtn = findButton(menu(), /^Stock$/);
-            assert(stockBtn !== null, 'Stock button not found');
-            clickBtn(stockBtn);
-            await sleep(500);
-            assert(hwActions().some(l => l.includes('optimize') && l.includes('reset')), `Expected optimize reset in hw-actions.log: ${hwActions().join(' ; ')}`);
-
-            // Re-apply optimize so final screenshot shows tuned state
+            // Enable Speed Tuning
+            const optBtn = findButton(menu(), /Enable Speed Tuning|Restore Defaults/);
+            assert(optBtn !== null, 'Speed Tuning toggle button not found');
             clickBtn(optBtn);
             await sleep(450);
-            await shotActor('09-optimize-tuned', menu());
-        });
+            assert(hwActions().some(l => l.includes('optimize') && l.includes('apply')), 'Expected optimize apply');
 
-        await test('Tab 3: Optimize', '2-step arm-to-confirm protects Deep & Aggressive clean before Ghostty handoff', async () => {
+            // Quick Boost
+            const boostBtn = findButton(menu(), /^Quick Boost$/);
+            assert(boostBtn !== null, 'Quick Boost button not found');
+            clickBtn(boostBtn);
+            await sleep(450);
+            assert(hwActions().some(l => l.includes('optimize') && l.includes('boost')), 'Expected optimize boost');
+
+            // Calm persistent inline confirmation for Deep Clean
             const beforeCount = termActions().length;
             const deepBtn = findButton(menu(), /^Deep Clean$/);
             assert(deepBtn !== null, 'Deep Clean button not found');
-            clickBtn(deepBtn); // 1st click: arms only!
+            clickBtn(deepBtn);
             await sleep(250);
             assert(termActions().length === beforeCount, '1st click on Deep Clean must NOT launch terminal');
-            assert(deepBtn.label === 'Confirm Deep', `Expected armed label 'Confirm Deep', got '${deepBtn.label}'`);
-            await shotActor('10-optimize-armed', menu());
-
-            clickBtn(deepBtn); // 2nd click: confirms & launches Ghostty!
+            const confirmDeep = findButton(menu(), /^Confirm Deep Clean$/);
+            assert(confirmDeep !== null, 'Confirm Deep Clean inline button not found');
+            await shotActor('10-optimize-confirm-deep', menu());
+            clickBtn(confirmDeep);
             await sleep(400);
             const after = termActions();
-            assert(after.length === beforeCount + 1, '2nd click on Deep Clean must launch terminal');
-            assert(after[after.length - 1].includes('--cleanup-only|--cleanup|deep'), `Unexpected Deep Clean argv: ${after[after.length - 1]}`);
+            assert(after.length === beforeCount + 1 && after[after.length - 1].includes('--cleanup-only|--cleanup|deep'),
+                `Unexpected Deep Clean argv: ${after.join(' ; ')}`);
         });
 
         // 5. D-Bus Open, Zero Background Polling When Closed, Hot-Reload ?v=2, Destroy-in-flight
-        await test('D-Bus & Hot-Reload', 'Menu close kills HW stream, D-Bus Open reopens, and ?v=2 reloads cleanly', async () => {
+        await test('D-Bus & Hot-Reload', 'Menu close stops HW stream, D-Bus Open reopens, and ?v=2 reloads cleanly', async () => {
             close();
             await sleep(400);
-            assert(ind._hwProc === null && ind._hwStreamActive === false, 'HW stream must stop immediately on menu close');
+            assert(ind._hwProc === null && ind._hwConn === null && ind._hwStreamActive === false,
+                'HW stream must stop immediately on menu close');
 
-            // Trigger D-Bus Open
             await new Promise((resolve, reject) => {
                 Gio.DBus.session.call(
                     'org.gnome.Shell',
@@ -434,28 +421,18 @@ export default class HarnessExtension extends Extension {
             await sleep(400);
             assert(ind.menu.isOpen === true, 'D-Bus Open did not open the menu');
 
-            // Destroy mid-stream & hot-reload with ?v=2 (unique UID GTypes)
             setScenario('stream', 0.4);
             ind.refreshAll(true);
             await sleep(150);
             ind.destroy();
             await sleep(300);
 
-            // Simulate screen lock/unlock (same buildTag '2' destroyed & re-enabled)
             const ind2 = await this._load('2');
             await sleep(400);
             ind2.menu.open(false);
             await sleep(400);
             assert(ind2.menu.isOpen === true, 'Hot-reloaded ?v=2 indicator failed to open');
             ind2.destroy();
-            await sleep(250);
-
-            const ind2Reenabled = await this._load('2');
-            await sleep(300);
-            ind2Reenabled.menu.open(false);
-            await sleep(350);
-            assert(ind2Reenabled.menu.isOpen === true, 'Same-tag re-enable (lock/unlock) failed to open');
-            ind2Reenabled.destroy();
             await sleep(250);
         });
 

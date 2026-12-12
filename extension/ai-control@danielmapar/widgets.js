@@ -434,3 +434,61 @@ export function makeRingStack(sizeClass, pct, unitText = 'used', level = 'ok') {
     stack.add_child(center);
     return {stack, ring, pctLabel, unitLabel};
 }
+
+// ---------------------------------------------------------------------------------------------
+// makeDrawer — calm progressive-disclosure drawer (collapsed by default)
+// ---------------------------------------------------------------------------------------------
+export function makeDrawer(title, opts = {}) {
+    let open = Boolean(opts.open);
+    const box = vbox(`ac-drawer ${opts.styleClass ?? ''}`.trim(), {x_expand: true});
+
+    const headerBtn = new St.Button({
+        style_class: 'ac-drawer-head',
+        can_focus: true,
+        x_expand: true,
+        toggle_mode: true,
+        checked: open,
+    });
+    const headRow = hbox('ac-drawer-head-row', {x_expand: true, y_align: ALIGN.CENTER});
+    const chevron = lbl(open ? '▾' : '▸', 'ac-drawer-chev', {y_align: ALIGN.CENTER});
+    const titleLabel = lbl(title, 'ac-drawer-title', {x_expand: true, y_align: ALIGN.CENTER});
+    const summaryLabel = lbl(opts.summary ?? '', 'ac-drawer-summary', {y_align: ALIGN.CENTER});
+    summaryLabel.visible = Boolean(opts.summary);
+    add(headRow, chevron, titleLabel, summaryLabel);
+    headerBtn.set_child(headRow);
+
+    const body = vbox(`ac-drawer-body ${opts.bodyClass ?? ''}`.trim(), {
+        x_expand: true,
+        visible: open,
+    });
+
+    const setOpen = next => {
+        const val = Boolean(next);
+        if (val === open)
+            return;
+        open = val;
+        headerBtn.checked = open;
+        chevron.text = open ? '▾' : '▸';
+        body.visible = open;
+        opts.onToggle?.(open);
+    };
+
+    headerBtn.connect('clicked', () => setOpen(!open));
+    add(box, headerBtn, body);
+
+    return {
+        box,
+        headerBtn,
+        body,
+        titleLabel,
+        summaryLabel,
+        chevron,
+        isOpen: () => open,
+        setOpen,
+        setSummary(text) {
+            const s = `${text ?? ''}`;
+            summaryLabel.text = s;
+            summaryLabel.visible = s.length > 0;
+        },
+    };
+}

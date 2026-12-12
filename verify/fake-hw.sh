@@ -26,11 +26,12 @@ NAMED_COLORS = {
     "purple": "8e5cf6",
     "crimson": "ff2a44",
     "red": "ff2a44",
-    "amber": "ff9900",
-    "ember": "ff4400",
-    "emerald": "22dd77",
+    "amber": "ff9d2e",
+    "ember": "ff3300",
+    "emerald": "28e070",
+    "cobalt": "3b7cf5",
     "blue": "3b7cf5",
-    "white": "ffffff",
+    "white": "f0f6ff",
     "off": "000000",
     "black": "000000",
 }
@@ -42,7 +43,7 @@ def default_state():
         "timestamp_ms": int(time.time() * 1000),
         "daemon_connected": True,
         "read_only": False,
-        "version": "1.2.0",
+        "version": "1.3.0",
         "model": "Alienware x17 R2",
         "fan_control_available": True,
         "cpu_temp_c": 62.0,
@@ -80,6 +81,7 @@ def default_state():
             "hwp_dynamic_boost": False,
             "tcc_offset_c": 0,
             "tcc_ceiling_c": 100,
+            "tcc_writable": False,
             "gpu_name": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
             "gpu_temp_c": 46.0,
             "gpu_watts_live": 22.4,
@@ -326,12 +328,16 @@ def main():
             st["power"]["thermal_guard_note"] = None
             st["last_action_note"] = "Thermal Guard disabled"
         else:
-            cap = max(35, min(95, int(raw_v.rstrip("c°"))))
-            st["power"]["max_temp_c"] = cap
-            st["config"]["power"]["max_temp_c"] = cap
-            st["power"]["thermal_guard_active"] = st.get("cpu_temp_c", 0) >= cap - 6
-            st["power"]["thermal_guard_note"] = f"Armed <= {cap}°C (cool)"
-            st["last_action_note"] = f"Thermal Guard locked <= {cap}°C"
+            req_cap = int(raw_v.rstrip("c°"))
+            if req_cap < 60 or req_cap > 95:
+                st["ok"] = False
+                st["error"] = f"thermal cap {req_cap}°C is unsafe (allowed range is 60..=95°C)"
+            else:
+                st["power"]["max_temp_c"] = req_cap
+                st["config"]["power"]["max_temp_c"] = req_cap
+                st["power"]["thermal_guard_active"] = st.get("cpu_temp_c", 0) >= req_cap - 6
+                st["power"]["thermal_guard_note"] = f"Armed <= {req_cap}°C (boot-safe · >= 30W floor)"
+                st["last_action_note"] = f"Thermal Guard armed <= {req_cap}°C"
     elif cmd == "boost-all":
         val = int(args[1])
         raw = val if "--raw" in args else pct_to_raw(val)
@@ -393,7 +399,8 @@ def main():
         recalc_uncapped(st)
     elif cmd == "stock":
         p = st["power"]
-        st["config"]["power"] = {}
+        keep_cap = p.get("max_temp_c")
+        st["config"]["power"] = {"max_temp_c": keep_cap} if keep_cap is not None else {}
         p["profile"] = "balanced"
         p["cpu_pl1_w"] = 65
         p["cpu_pl2_w"] = 115

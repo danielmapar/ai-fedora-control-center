@@ -1,12 +1,7 @@
-/* AI Fedora Control Center — Unified GNOME Shell 50/51 Dark-Glass Theme (AI Tracker aesthetic).
- * Every core class uses `.ac-`. Hardware tab extensions live in `styles-hardware.css` (`.ac-hw-*`)
- * and are concatenated into `stylesheet.css` by install.sh and verify/run.sh.
- *
- * Palette (harmonized with AI Tracker)
- *   ok    #57d98a   warn  #f6c453   bad  #ff6b6b   idle  rgba(255,255,255,0.40)
- *   Updates   teal → indigo  #1fae9f → #545ee0   (rings: #44e3c9 → #6a6ff5)
- *   Hardware  coral → ember  #ee9067 → #cf5f3b   (rings: #ffc09f → #e0663c)
- *   Optimize  sky → violet   #4b8bf5 → #8e5cf6   (rings: #7ab8ff → #b37aff)
+/* AI Fedora Control Center — Unified GNOME Shell 50/51 Dark-Glass Theme.
+ * Cohesive precision palette:
+ *   Primary accent:  cyan → cobalt   #0ea5e9 → #3b82f6  (active rings/bars: #22d3ee → #3b82f6)
+ *   Semantic status: ok #34d399 · warn #fbbf24 · bad #f87171 · idle rgba(255,255,255,0.42)
  */
 
 /* ---------- panel button ---------- */
@@ -18,10 +13,10 @@
   height: 6px;
   border-radius: 999px;
   border: 1.5px solid #000000;
-  background-color: #f6c453;
+  background-color: #fbbf24;
 }
-.ac-panel-badge.ac-level-cyan { background-color: #44e3c9; }
-.ac-panel-badge.ac-level-bad  { background-color: #ff6b6b; }
+.ac-panel-badge.ac-level-cyan { background-color: #22d3ee; }
+.ac-panel-badge.ac-level-bad  { background-color: #f87171; }
 
 /* ---------- menu shell ---------- */
 
@@ -31,9 +26,9 @@
 }
 
 .ac-root {
-  width: 27.5em;
-  color: #ffffff;
-  padding: 6px 4px 4px 4px;
+  width: 28em;
+  color: #f8fafc;
+  padding: 6px 5px 4px 5px;
 }
 
 /* ---------- segmented 3-tab header ---------- */
@@ -42,26 +37,25 @@
   spacing: 4px;
   padding: 4px;
   border-radius: 14px;
-  background-color: rgba(0, 0, 0, 0.24);
+  background-color: rgba(0, 0, 0, 0.28);
 }
 
 .ac-tab {
-  padding: 7px 8px;
+  padding: 8px 8px;
   border-radius: 10px;
   color: rgba(255, 255, 255, 0.66);
   font-weight: 700;
-  transition-duration: 180ms;
+  transition-duration: 150ms;
 }
-.ac-tab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.07); }
-.ac-tab:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.35); }
+.ac-tab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
+.ac-tab:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.45); }
 .ac-tab:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
+  background-gradient-start: #0ea5e9;
+  background-gradient-end: #3b82f6;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
-.ac-tab-updates:checked  { background-gradient-start: #1fae9f; background-gradient-end: #545ee0; }
-.ac-tab-hardware:checked { background-gradient-start: #ee9067; background-gradient-end: #cf5f3b; }
-.ac-tab-optimize:checked { background-gradient-start: #4b8bf5; background-gradient-end: #8e5cf6; }
 
 .ac-tab-inner { spacing: 6px; }
 .ac-tab-icon { icon-size: 1.05em; }
@@ -76,164 +70,134 @@
   height: 6px;
   border: 1.5px solid rgba(0, 0, 0, 0.45);
 }
-.ac-tab-dot.ac-level-cyan { background-color: #44e3c9; }
-.ac-tab-dot.ac-level-warn { background-color: #f6c453; }
-.ac-tab-dot.ac-level-bad  { background-color: #ff6b6b; }
+.ac-tab-dot.ac-level-cyan { background-color: #22d3ee; }
+.ac-tab-dot.ac-level-warn { background-color: #fbbf24; }
+.ac-tab-dot.ac-level-bad  { background-color: #f87171; }
 
 /* loading shimmer strip under tabs */
 .ac-progress {
   height: 2px;
-  margin: 5px 22px 4px 22px;
-}
-.ac-progress.ac-updates  { -ac-progress-color: #4fe0cc; }
-.ac-progress.ac-hardware { -ac-progress-color: #ff9d78; }
-.ac-progress.ac-optimize { -ac-progress-color: #8cbeff; }
-
-/* ---------- live telemetry ribbon ---------- */
-
-.ac-telemetry-ribbon {
-  spacing: 6px;
-  margin: 0 2px 8px 2px;
-  padding: 5px 8px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  background-color: rgba(255, 255, 255, 0.035);
-}
-.ac-rib-pill {
-  font-size: 0.74em;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.78);
-  font-feature-settings: "tnum";
+  margin: 5px 22px 5px 22px;
+  -ac-progress-color: #22d3ee;
 }
 
 /* ---------- viewport & pages ---------- */
 
 .ac-viewport-scroll {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   padding-bottom: 6px;
 }
 .ac-content { spacing: 0; padding: 0 2px; }
-.ac-tab-page { spacing: 11px; }
+.ac-tab-page { spacing: 10px; }
 
-/* ---------- health banner ---------- */
+/* ---------- unified summary hero (Updates) ---------- */
 
-.ac-banner {
-  spacing: 10px;
-  padding: 9px 12px 9px 13px;
-  border-radius: 12px;
-  background-color: rgba(255, 255, 255, 0.05);
+.ac-upd-hero {
+  spacing: 8px;
+  padding: 11px 13px;
 }
-.ac-banner.ac-level-ok   { background-color: rgba(87, 217, 138, 0.11); }
-.ac-banner.ac-level-warn { background-color: rgba(246, 196, 83, 0.14); }
-.ac-banner.ac-level-bad  { background-color: rgba(255, 107, 107, 0.16); }
+.ac-upd-hero.ac-level-ok   { border-color: rgba(52, 211, 153, 0.24); background-color: rgba(52, 211, 153, 0.07); }
+.ac-upd-hero.ac-level-warn { border-color: rgba(251, 191, 36, 0.28); background-color: rgba(251, 191, 36, 0.09); }
+.ac-upd-hero.ac-level-bad  { border-color: rgba(248, 113, 113, 0.30); background-color: rgba(248, 113, 113, 0.10); }
+.ac-upd-hero.ac-level-cyan { border-color: rgba(34, 211, 238, 0.28); background-color: rgba(34, 211, 238, 0.08); }
+.ac-upd-hero-top { spacing: 10px; }
+.ac-upd-hero-text { spacing: 2px; }
+.ac-upd-title { font-weight: 800; font-size: 0.96em; color: #ffffff; }
+.ac-upd-sub { font-size: 0.79em; color: rgba(255, 255, 255, 0.62); font-feature-settings: "tnum"; }
+
 .ac-banner-dot { width: 10px; height: 10px; border-radius: 5px; background-color: rgba(255, 255, 255, 0.35); }
-.ac-level-ok .ac-banner-dot   { background-color: #57d98a; box-shadow: 0 0 0 3px rgba(87, 217, 138, 0.22); }
-.ac-level-warn .ac-banner-dot { background-color: #f6c453; box-shadow: 0 0 0 3px rgba(246, 196, 83, 0.24); }
-.ac-level-bad .ac-banner-dot  { background-color: #ff6b6b; box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.26); }
-.ac-banner-text { font-weight: 700; font-size: 0.93em; color: rgba(255, 255, 255, 0.88); }
-.ac-banner.ac-level-ok .ac-banner-text   { color: #c4f2d6; }
-.ac-banner.ac-level-warn .ac-banner-text { color: #ffe6ad; }
-.ac-banner.ac-level-bad .ac-banner-text  { color: #ffc9c9; }
-.ac-pips { spacing: 4px; }
-.ac-pip { width: 6px; height: 6px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.28); }
-.ac-pip.ac-level-ok   { background-color: #57d98a; }
-.ac-pip.ac-level-warn { background-color: #f6c453; }
-.ac-pip.ac-level-bad  { background-color: #ff6b6b; }
-.ac-pip.ac-level-idle { background-color: rgba(255, 255, 255, 0.28); }
-
-/* ---------- host hero header ---------- */
-
-.ac-hero { spacing: 11px; padding: 0 2px; }
-.ac-avatar {
-  width: 2.45em;
-  height: 2.45em;
-  border-radius: 999px;
-  background-gradient-direction: vertical;
-}
-.ac-updates .ac-avatar  { background-gradient-start: #2cc9b5; background-gradient-end: #5560e2; }
-.ac-hardware .ac-avatar { background-gradient-start: #f6a580; background-gradient-end: #cf5f3b; }
-.ac-optimize .ac-avatar { background-gradient-start: #5ea0ff; background-gradient-end: #8a5cf5; }
-.ac-avatar-icon { icon-size: 1.25em; color: #ffffff; }
-.ac-hero-text { spacing: 3px; }
-.ac-hero-name { font-weight: 700; font-size: 0.96em; }
-.ac-hero-meta { spacing: 7px; }
-.ac-plan {
-  font-size: 0.72em;
-  font-weight: 800;
-  padding: 1px 8px;
-  border-radius: 999px;
-}
-.ac-updates .ac-plan  { color: #a6f0e6; background-color: rgba(47, 200, 181, 0.20); }
-.ac-hardware .ac-plan { color: #ffc6ad; background-color: rgba(232, 132, 95, 0.22); }
-.ac-optimize .ac-plan { color: #d6e6ff; background-color: rgba(94, 160, 255, 0.22); }
-.ac-hero-sub { font-size: 0.78em; color: rgba(255, 255, 255, 0.56); font-feature-settings: "tnum"; }
-
-/* ---------- sub-tabs (pill toggle inside Updates) ---------- */
-
-.ac-subtabs {
-  spacing: 4px;
-  padding: 3px;
-  border-radius: 11px;
-  background-color: rgba(0, 0, 0, 0.22);
-}
-.ac-subtab {
-  padding: 5px 10px;
-  border-radius: 8px;
-  font-size: 0.82em;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.64);
-  transition-duration: 140ms;
-}
-.ac-subtab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.06); }
-.ac-subtab:checked {
-  color: #ffffff;
-  background-color: rgba(255, 255, 255, 0.13);
-}
+.ac-level-ok .ac-banner-dot   { background-color: #34d399; box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22); }
+.ac-level-cyan .ac-banner-dot { background-color: #22d3ee; box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.24); }
+.ac-level-warn .ac-banner-dot { background-color: #fbbf24; box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.24); }
+.ac-level-bad .ac-banner-dot  { background-color: #f87171; box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.26); }
 
 /* ---------- buttons ---------- */
 
-.ac-actions-row { spacing: 7px; }
+.ac-actions-row { spacing: 8px; }
 .ac-button {
-  padding: 6px 12px;
+  padding: 7px 13px;
   border-radius: 999px;
-  font-size: 0.82em;
+  font-size: 0.83em;
   font-weight: 700;
   color: #ffffff;
-  background-color: rgba(255, 255, 255, 0.09);
+  background-color: rgba(255, 255, 255, 0.10);
   transition-duration: 120ms;
 }
-.ac-button:hover { background-color: rgba(255, 255, 255, 0.16); }
-.ac-button:active { background-color: rgba(255, 255, 255, 0.22); }
-.ac-button:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.38); }
-.ac-button:insensitive { color: rgba(255, 255, 255, 0.45); background-color: rgba(255, 255, 255, 0.05); }
-.ac-button-accent { background-gradient-direction: horizontal; }
-.ac-updates .ac-button-accent  { background-gradient-start: #1fae9f; background-gradient-end: #545ee0; }
-.ac-hardware .ac-button-accent { background-gradient-start: #ee9067; background-gradient-end: #cf5f3b; }
-.ac-optimize .ac-button-accent { background-gradient-start: #4b8bf5; background-gradient-end: #8e5cf6; }
+.ac-button:hover { background-color: rgba(255, 255, 255, 0.17); }
+.ac-button:active { background-color: rgba(255, 255, 255, 0.24); }
+.ac-button:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.45); }
+.ac-button:insensitive { color: rgba(255, 255, 255, 0.44); background-color: rgba(255, 255, 255, 0.05); }
+.ac-button-accent {
+  background-gradient-direction: horizontal;
+  background-gradient-start: #0ea5e9;
+  background-gradient-end: #3b82f6;
+}
+.ac-button-accent:hover {
+  background-gradient-start: #22d3ee;
+  background-gradient-end: #4f8cf7;
+}
 .ac-root .ac-button.ac-button-armed {
   background-gradient-direction: none;
-  color: #ffe1a0;
-  background-color: rgba(246, 196, 83, 0.28);
+  color: #fef3c7;
+  background-color: rgba(245, 158, 11, 0.34);
+  border: 1px solid rgba(251, 191, 36, 0.45);
 }
 
-/* ---------- sections & cards ---------- */
-
-.ac-section { spacing: 6px; }
-.ac-section-head { padding: 0 4px; }
-.ac-section-title { font-size: 0.76em; font-weight: 800; color: rgba(255, 255, 255, 0.54); }
-.ac-section-aside { font-size: 0.76em; color: rgba(255, 255, 255, 0.46); font-feature-settings: "tnum"; }
+/* ---------- cards & collapsible drawers ---------- */
 
 .ac-card {
-  spacing: 10px;
-  padding: 12px 13px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  spacing: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
   background-color: rgba(255, 255, 255, 0.045);
 }
-.ac-list-card { spacing: 0; padding: 3px 13px; }
-.ac-muted { font-size: 0.84em; color: rgba(255, 255, 255, 0.52); padding: 4px; }
+.ac-list-card { spacing: 0; padding: 4px 12px; }
+.ac-muted { font-size: 0.84em; color: rgba(255, 255, 255, 0.56); padding: 4px; }
+.ac-section-aside { font-size: 0.79em; font-weight: 700; color: rgba(255, 255, 255, 0.62); font-feature-settings: "tnum"; }
 
-/* ---------- rows & chips ---------- */
+.ac-drawer { spacing: 8px; }
+.ac-drawer-head {
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background-color: rgba(255, 255, 255, 0.04);
+  transition-duration: 120ms;
+}
+.ac-drawer-head:hover { background-color: rgba(255, 255, 255, 0.09); }
+.ac-drawer-head:checked {
+  border-color: rgba(34, 211, 238, 0.25);
+  background-color: rgba(34, 211, 238, 0.07);
+}
+.ac-drawer-head-row { spacing: 8px; }
+.ac-drawer-chev { font-size: 0.85em; font-weight: 800; color: #38bdf8; }
+.ac-drawer-title { font-size: 0.85em; font-weight: 700; color: #f8fafc; }
+.ac-drawer-summary { font-size: 0.78em; color: rgba(255, 255, 255, 0.54); font-feature-settings: "tnum"; }
+.ac-drawer-body { spacing: 8px; padding: 2px 2px 0 2px; }
+
+.ac-confirm-bar {
+  spacing: 8px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  background-color: rgba(251, 191, 36, 0.09);
+}
+
+/* ---------- click-to-expand category rows & chips ---------- */
+
+.ac-cat-wrap {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.ac-cat-wrap:first-child { border-top-width: 0; }
+
+.ac-cat-row-btn {
+  border-radius: 10px;
+  padding: 0 2px;
+  transition-duration: 110ms;
+}
+.ac-cat-row-btn:hover { background-color: rgba(255, 255, 255, 0.05); }
+.ac-cat-chev { font-size: 0.82em; color: rgba(255, 255, 255, 0.45); padding-left: 2px; }
+.ac-cat-items { spacing: 4px; padding: 0 6px 9px 28px; }
 
 .ac-row {
   spacing: 10px;
@@ -241,148 +205,127 @@
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 .ac-row:first-child { border-top-width: 0; }
-.ac-row-compact { padding: 7px 0; }
-.ac-row-icon { icon-size: 1.1em; color: rgba(255, 255, 255, 0.62); padding-top: 2px; }
-.ac-row.ac-level-warn .ac-row-icon { color: #f6c453; }
-.ac-row.ac-level-bad  .ac-row-icon { color: #ff8f8f; }
+.ac-cat-row { border-top-width: 0; }
+.ac-row-compact { padding: 5px 0; }
+.ac-row-icon { icon-size: 1.1em; color: rgba(255, 255, 255, 0.68); }
+.ac-row.ac-level-warn .ac-row-icon { color: #fbbf24; }
+.ac-row.ac-level-bad  .ac-row-icon { color: #f87171; }
 .ac-row-text { spacing: 2px; }
 .ac-row-top { spacing: 8px; }
-.ac-row-name { font-size: 0.89em; font-weight: 700; }
-.ac-row-detail { font-size: 0.77em; color: rgba(255, 255, 255, 0.56); font-feature-settings: "tnum"; }
-.ac-row-item { font-size: 0.74em; color: rgba(255, 255, 255, 0.46); padding-left: 2px; }
+.ac-row-name { font-size: 0.89em; font-weight: 700; color: #f8fafc; }
+.ac-row-detail { font-size: 0.79em; color: rgba(255, 255, 255, 0.60); font-feature-settings: "tnum"; }
+.ac-row-item { font-size: 0.78em; color: rgba(255, 255, 255, 0.66); font-feature-settings: "tnum"; }
 
 .ac-chip {
   spacing: 5px;
-  min-width: 4.2em;
-  padding: 2px 9px;
+  min-width: 4.4em;
+  padding: 3px 9px;
   border-radius: 999px;
 }
 .ac-chip-dot { width: 6px; height: 6px; border-radius: 4px; }
-.ac-chip-label { font-size: 0.72em; font-weight: 800; font-feature-settings: "tnum"; }
-.ac-chip.ac-level-ok   { color: #93e9b4; background-color: rgba(87, 217, 138, 0.14); }
-.ac-chip.ac-level-ok .ac-chip-dot { background-color: #57d98a; }
-.ac-chip.ac-level-warn { color: #ffd88a; background-color: rgba(246, 196, 83, 0.16); }
-.ac-chip.ac-level-warn .ac-chip-dot { background-color: #f6c453; }
-.ac-chip.ac-level-bad  { color: #ffaeae; background-color: rgba(255, 107, 107, 0.18); }
-.ac-chip.ac-level-bad .ac-chip-dot { background-color: #ff6b6b; }
-.ac-chip.ac-level-idle { color: rgba(255, 255, 255, 0.60); background-color: rgba(255, 255, 255, 0.07); }
-.ac-chip.ac-level-idle .ac-chip-dot { background-color: rgba(255, 255, 255, 0.35); }
+.ac-chip-label { font-size: 0.78em; font-weight: 700; font-feature-settings: "tnum"; }
+.ac-chip.ac-level-ok   { color: #a7f3d0; background-color: rgba(52, 211, 153, 0.15); }
+.ac-chip.ac-level-ok .ac-chip-dot { background-color: #34d399; }
+.ac-chip.ac-level-warn { color: #fde68a; background-color: rgba(251, 191, 36, 0.17); }
+.ac-chip.ac-level-warn .ac-chip-dot { background-color: #fbbf24; }
+.ac-chip.ac-level-bad  { color: #fecaca; background-color: rgba(248, 113, 113, 0.18); }
+.ac-chip.ac-level-bad .ac-chip-dot { background-color: #f87171; }
+.ac-chip.ac-level-idle { color: rgba(255, 255, 255, 0.64); background-color: rgba(255, 255, 255, 0.08); }
+.ac-chip.ac-level-idle .ac-chip-dot { background-color: rgba(255, 255, 255, 0.36); }
 
 /* ---------- notices ---------- */
 
-.ac-notice { spacing: 11px; padding: 9px 12px; border-radius: 12px; }
-.ac-notice.ac-level-warn { background-color: rgba(246, 196, 83, 0.11); }
-.ac-notice.ac-level-bad  { background-color: rgba(255, 107, 107, 0.13); }
+.ac-notice { spacing: 11px; padding: 10px 12px; border-radius: 12px; }
+.ac-notice.ac-level-warn { background-color: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.25); }
+.ac-notice.ac-level-bad  { background-color: rgba(248, 113, 113, 0.13); border: 1px solid rgba(248, 113, 113, 0.28); }
 .ac-notice-icon { icon-size: 1.2em; }
-.ac-notice.ac-level-warn .ac-notice-icon { color: #f6c453; }
-.ac-notice.ac-level-bad  .ac-notice-icon { color: #ff8f8f; }
+.ac-notice.ac-level-warn .ac-notice-icon { color: #fbbf24; }
+.ac-notice.ac-level-bad  .ac-notice-icon { color: #f87171; }
 .ac-notice-body { spacing: 2px; }
 .ac-notice-title { font-size: 0.88em; font-weight: 700; }
-.ac-notice-text { font-size: 0.78em; color: rgba(255, 255, 255, 0.68); }
+.ac-notice-text { font-size: 0.79em; color: rgba(255, 255, 255, 0.74); }
 
-/* ---------- gauges (rings & bars — AI Tracker style) ---------- */
+/* ---------- gauges (rings & bars) ---------- */
 
 .ac-ring-lg { width: 5.5em; height: 5.5em; }
-.ac-ring-md { width: 4.6em; height: 4.6em; }
+.ac-ring-md { width: 4.8em; height: 4.8em; }
 
 .ac-ring,
 .ac-bar {
-  -ac-ring-track: rgba(255, 255, 255, 0.09);
-  -ac-ring-thickness: 0.11;
+  -ac-ring-track: rgba(255, 255, 255, 0.10);
+  -ac-ring-thickness: 0.12;
+  -ac-ring-from: #22d3ee;
+  -ac-ring-to: #3b82f6;
 }
-.ac-updates .ac-ring,
-.ac-updates .ac-bar  { -ac-ring-from: #44e3c9; -ac-ring-to: #6a6ff5; }
-.ac-hardware .ac-ring,
-.ac-hardware .ac-bar { -ac-ring-from: #ffc09f; -ac-ring-to: #e0663c; }
-.ac-optimize .ac-ring,
-.ac-optimize .ac-bar { -ac-ring-from: #7ab8ff; -ac-ring-to: #b37aff; }
 .ac-root .ac-ring.ac-level-warn,
-.ac-root .ac-bar.ac-level-warn { -ac-ring-from: #ffe49a; -ac-ring-to: #f39c26; }
+.ac-root .ac-bar.ac-level-warn { -ac-ring-from: #fde68a; -ac-ring-to: #f59e0b; }
 .ac-root .ac-ring.ac-level-bad,
-.ac-root .ac-bar.ac-level-bad  { -ac-ring-from: #ff9e8f; -ac-ring-to: #ec3750; }
+.ac-root .ac-bar.ac-level-bad  { -ac-ring-from: #fca5a5; -ac-ring-to: #ef4444; }
 
 .ac-ring-center { spacing: 0; }
-.ac-ring-pct { font-weight: 800; font-size: 1.28em; font-feature-settings: "tnum"; }
-.ac-ring-pct-wide { font-size: 1.08em; }
-.ac-ring-unit { font-size: 0.66em; font-weight: 600; color: rgba(255, 255, 255, 0.52); }
-.ac-ring-stack.ac-level-warn .ac-ring-pct { color: #ffd88a; }
-.ac-ring-stack.ac-level-bad  .ac-ring-pct { color: #ffa0a0; }
+.ac-ring-pct { font-weight: 800; font-size: 1.24em; font-feature-settings: "tnum"; }
+.ac-ring-pct-wide { font-size: 1.06em; }
+.ac-ring-unit { font-size: 0.76em; font-weight: 600; color: rgba(255, 255, 255, 0.56); }
+.ac-ring-stack.ac-level-warn .ac-ring-pct { color: #fde68a; }
+.ac-ring-stack.ac-level-bad  .ac-ring-pct { color: #fca5a5; }
 
 .ac-gauge-hero-sm { spacing: 14px; }
 .ac-gauge-info { spacing: 4px; }
 .ac-gauge-title { spacing: 6px; }
 .ac-gauge-label { font-size: 0.94em; font-weight: 800; }
-.ac-gauge-reset { font-size: 0.82em; font-weight: 600; color: rgba(255, 255, 255, 0.84); font-feature-settings: "tnum"; }
+.ac-gauge-reset { font-size: 0.84em; font-weight: 600; color: rgba(255, 255, 255, 0.88); font-feature-settings: "tnum"; }
 
-.ac-tag { font-size: 0.70em; font-weight: 800; padding: 1px 8px; border-radius: 999px; }
-.ac-tag.ac-level-ok   { color: #93e9b4; background-color: rgba(87, 217, 138, 0.16); }
-.ac-tag.ac-level-warn { color: #ffd88a; background-color: rgba(246, 196, 83, 0.18); }
-.ac-tag.ac-level-bad  { color: #ffb0b0; background-color: rgba(255, 107, 107, 0.20); }
+.ac-tag { font-size: 0.78em; font-weight: 700; padding: 2px 9px; border-radius: 999px; }
+.ac-tag.ac-level-ok   { color: #a7f3d0; background-color: rgba(52, 211, 153, 0.16); }
+.ac-tag.ac-level-warn { color: #fde68a; background-color: rgba(251, 191, 36, 0.18); }
+.ac-tag.ac-level-bad  { color: #fecaca; background-color: rgba(248, 113, 113, 0.20); }
 
 .ac-extra-head { padding-top: 2px; }
-.ac-extra-label { font-size: 0.76em; color: rgba(255, 255, 255, 0.64); }
-.ac-extra-value { font-size: 0.76em; font-weight: 700; color: rgba(255, 255, 255, 0.88); font-feature-settings: "tnum"; }
-.ac-bar { height: 6px; }
+.ac-extra-label { font-size: 0.79em; color: rgba(255, 255, 255, 0.66); }
+.ac-extra-value { font-size: 0.79em; font-weight: 700; color: rgba(255, 255, 255, 0.90); font-feature-settings: "tnum"; }
+.ac-bar { height: 7px; }
 
-/* ---------- Optimize Tab: PSI strip & Speed Tuning card ---------- */
+/* ---------- Optimize Tab: Speed Tuning & Cleanup ---------- */
 
-.ac-psi-strip {
-  spacing: 6px;
+.ac-speed-card { spacing: 9px; }
+.ac-clean-rows { spacing: 0; }
+.ac-kv-row { spacing: 8px; padding: 2px 2px; }
+.ac-kv-key { font-size: 0.80em; color: rgba(255, 255, 255, 0.62); }
+.ac-kv-val { font-size: 0.80em; font-weight: 700; color: rgba(255, 255, 255, 0.92); font-feature-settings: "tnum"; }
+.ac-opt-feedback {
+  font-size: 0.79em;
+  font-weight: 600;
+  color: #a7f3d0;
   padding: 6px 9px;
   border-radius: 10px;
-  background-color: rgba(0, 0, 0, 0.20);
+  background-color: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.24);
 }
-.ac-psi-title { font-size: 0.74em; font-weight: 700; color: rgba(255, 255, 255, 0.56); }
-.ac-psi-pill {
-  font-size: 0.72em;
-  font-weight: 800;
-  padding: 2px 7px;
-  border-radius: 999px;
-  color: #c4f2d6;
-  background-color: rgba(87, 217, 138, 0.14);
-  font-feature-settings: "tnum";
+.ac-opt-feedback.ac-opt-error {
+  color: #fecaca;
+  background-color: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.30);
 }
-.ac-psi-strip.ac-level-warn .ac-psi-pill { color: #ffe1a0; background-color: rgba(246, 196, 83, 0.18); }
-.ac-psi-strip.ac-level-bad  .ac-psi-pill { color: #ffb8b8; background-color: rgba(255, 107, 107, 0.22); }
-
-.ac-speed-card { spacing: 8px; }
-.ac-kv-row { spacing: 8px; }
-.ac-kv-key { font-size: 0.80em; color: rgba(255, 255, 255, 0.58); }
-.ac-kv-val { font-size: 0.80em; font-weight: 700; color: rgba(255, 255, 255, 0.90); font-feature-settings: "tnum"; }
-.ac-opt-feedback { font-size: 0.76em; color: #a8cbff; padding: 2px 2px; }
-.ac-opt-warn-note { font-size: 0.76em; color: #ffd88a; padding: 2px 4px; }
+.ac-opt-warn-note { font-size: 0.79em; color: #fde68a; }
 
 /* ---------- shared footer ---------- */
 
-.ac-footer { spacing: 8px; padding: 10px 4px 2px 8px; }
-.ac-footer-status { font-size: 0.78em; color: rgba(255, 255, 255, 0.52); font-feature-settings: "tnum"; }
-.ac-footer-status.ac-footer-busy { color: rgba(255, 255, 255, 0.82); }
-.ac-updates .ac-footer-status.ac-footer-busy  { color: #7fe6d6; }
-.ac-hardware .ac-footer-status.ac-footer-busy { color: #ffb699; }
-.ac-optimize .ac-footer-status.ac-footer-busy { color: #a8cbff; }
-.ac-footer-status.ac-footer-ok   { color: #93e9b4; }
-.ac-footer-status.ac-footer-warn { color: #f6c453; }
+.ac-footer { spacing: 8px; padding: 9px 4px 2px 8px; }
+.ac-footer-status { font-size: 0.80em; color: rgba(255, 255, 255, 0.56); font-feature-settings: "tnum"; }
+.ac-footer-status.ac-footer-busy { color: #38bdf8; }
+.ac-footer-status.ac-footer-ok   { color: #a7f3d0; }
+.ac-footer-status.ac-footer-warn { color: #fbbf24; }
 
 .ac-refresh {
-  padding: 5px 13px 5px 10px;
+  padding: 6px 13px 6px 10px;
   border-radius: 999px;
   color: #ffffff;
-  background-color: rgba(255, 255, 255, 0.08);
+  background-color: rgba(255, 255, 255, 0.09);
   transition-duration: 120ms;
 }
-.ac-refresh:hover { background-color: rgba(255, 255, 255, 0.15); }
-.ac-refresh:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.35); }
-.ac-refresh:insensitive { color: rgba(255, 255, 255, 0.50); background-color: rgba(255, 255, 255, 0.05); }
+.ac-refresh:hover { background-color: rgba(255, 255, 255, 0.16); }
+.ac-refresh:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.45); }
+.ac-refresh:insensitive { color: rgba(255, 255, 255, 0.45); background-color: rgba(255, 255, 255, 0.05); }
 .ac-refresh-inner { spacing: 6px; }
 .ac-refresh-icon { icon-size: 0.96em; }
 .ac-refresh-label { font-size: 0.82em; font-weight: 700; }
-
-.ac-quit {
-  padding: 6px 8px;
-  border-radius: 999px;
-  color: rgba(255, 255, 255, 0.62);
-  transition-duration: 120ms;
-}
-.ac-quit:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.12); }
-.ac-quit:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.35); }
-.ac-quit-icon { icon-size: 0.96em; }

@@ -14,6 +14,14 @@ pub fn task_rust_toolchain(ctx: &RunContext) -> TaskResult {
             .with_note("rustup not found");
     }
     let chk = ctx.run(&["rustup", "check"], 60.0);
+    if chk.code != 0 {
+        return TaskResult::new("rustup", "runtimes", "Rustup & toolchains", Status::Failed)
+            .with_error(format!(
+                "rustup check failed (rc={}): {}",
+                chk.code,
+                snip(&chk.stderr, 180)
+            ));
+    }
     let lines: Vec<String> = chk
         .stdout
         .lines()
@@ -280,6 +288,43 @@ fn detect_node_major_pin(ctx: &RunContext) -> u32 {
         .unwrap_or(24)
 }
 
+fn scan_global_npm_packages(node_prefix: &Path) -> Vec<(String, String)> {
+    let mut pkgs = Vec::new();
+    let nm = node_prefix.join("lib").join("node_modules");
+    let Ok(entries) = fs::read_dir(&nm) else {
+        return pkgs;
+    };
+    let read_ver = |dir: &Path| -> Option<String> {
+        let raw = fs::read_to_string(dir.join("package.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        val.get("version").and_then(|v| v.as_str()).map(String::from)
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if !p.is_dir() || name.starts_with('.') || name == "npm" || name == "corepack" {
+            continue;
+        }
+        if name.starts_with('@') {
+            if let Ok(sub) = fs::read_dir(&p) {
+                for se in sub.flatten() {
+                    let sp = se.path();
+                    if sp.is_dir()
+                        && let Some(ver) = read_ver(&sp)
+                    {
+                        let full = format!("{name}/{}", se.file_name().to_string_lossy());
+                        pkgs.push((full, ver));
+                    }
+                }
+            }
+        } else if let Some(ver) = read_ver(&p) {
+            pkgs.push((name, ver));
+        }
+    }
+    pkgs.sort_by(|a, b| a.0.cmp(&b.0));
+    pkgs
+}
+
 pub fn task_node_and_npm(ctx: &RunContext) -> TaskResult {
     let node_bin = ctx.hp.local_bin.join("node");
     if !node_bin.exists() {
@@ -290,6 +335,127 @@ pub fn task_node_and_npm(ctx: &RunContext) -> TaskResult {
     let npm_bin = ctx.hp.local_bin.join("npm");
     let npm_s = npm_bin.to_string_lossy().to_string();
     let major = detect_node_major_pin(ctx);
+
+    static NODE_DIR_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"node-(v\d+\.\d+\.\d+)-").unwrap());
+    let node_prefix = fs::canonicalize(&node_bin)
+        .ok()
+        .and_then(|p| p.parent().and_then(|b| b.parent()).map(Path::to_path_buf));
+    let fast_node_ver = node_prefix
+        .as_ref()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+        .and_then(|n| NODE_DIR_RE.captures(n).map(|c| c[1].to_string()));
+
+    // In dry-run mode, read local Node version + global package.json directly in pure Rust
+    // and check registry.npmjs.org/<pkg>/latest in parallel (~0.25s vs 5.05s `npm outdated -g`!).
+    if ctx.dry_run
+        && let (Some(installed), Some(prefix)) = (fast_node_ver.clone(), node_prefix.as_ref())
+    {
+        let globals = scan_global_npm_packages(prefix);
+        let (idx_res, npm_res) = io_join(
+            || ctx.http.get_json(NODE_INDEX_URL, 15),
+            || -> Result<Vec<String>, String> {
+                if globals.is_empty() {
+                    return Ok(Vec::new());
+                }
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = globals
+                        .iter()
+                        .map(|(pkg, cur_v)| {
+                            s.spawn(move || -> Result<Option<String>, String> {
+                                let encoded = pkg.replace('/', "%2F");
+                                let url = format!("https://registry.npmjs.org/{encoded}/latest");
+                                let meta = ctx.http.get_json(&url, 10)?;
+                                let latest = meta
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if !latest.is_empty() && ver_cmp(cur_v, latest).is_lt() {
+                                    Ok(Some(pkg.clone()))
+                                } else {
+                                    Ok(None)
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::new();
+                    for h in handles {
+                        match h.join() {
+                            Ok(Ok(Some(p))) => out.push(p),
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => return Err(e),
+                            Err(_) => return Err("npm registry worker panicked".into()),
+                        }
+                    }
+                    out.sort();
+                    Ok(out)
+                })
+            },
+        );
+        let index = match idx_res {
+            Ok(serde_json::Value::Array(arr)) => arr,
+            Ok(_) => {
+                return TaskResult::new("nodejs", "runtimes", "Node.js LTS & global npm", Status::Failed)
+                    .with_before_after(&installed, &installed)
+                    .with_error("Unexpected nodejs.org index JSON");
+            }
+            Err(e) => {
+                return TaskResult::new("nodejs", "runtimes", "Node.js LTS & global npm", Status::Failed)
+                    .with_before_after(&installed, &installed)
+                    .with_error(e);
+            }
+        };
+        let outdated_pkgs = match npm_res {
+            Ok(v) => v,
+            Err(e) => {
+                return TaskResult::new("nodejs", "runtimes", "Node.js LTS & global npm", Status::Failed)
+                    .with_before_after(&installed, &installed)
+                    .with_error(format!("npm registry check failed: {e}"));
+            }
+        };
+        let prefix_v = format!("v{major}.");
+        let cand = index.iter().find(|x| {
+            let ver_ok = x
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.starts_with(&prefix_v))
+                .unwrap_or(false);
+            let file_ok = x
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|f| f.as_str() == Some("linux-x64")))
+                .unwrap_or(false);
+            ver_ok && file_ok
+        });
+        let Some(latest_node) = cand.and_then(|c| c.get("version")).and_then(|v| v.as_str()) else {
+            return TaskResult::new("nodejs", "runtimes", "Node.js LTS & global npm", Status::Failed)
+                .with_before_after(&installed, &installed)
+                .with_error(format!("No linux-x64 Node v{major}.x release found in nodejs.org index"));
+        };
+        let node_needs_update = ver_cmp(&installed, latest_node).is_lt();
+        if !node_needs_update && outdated_pkgs.is_empty() {
+            return TaskResult::new("nodejs", "runtimes", "Node.js LTS & global npm", Status::UpToDate)
+                .with_before_after(&installed, &installed)
+                .with_note(format!(
+                    "Pinned to Node {major}.x LTS (.tool-versions); 0 outdated global npm pkgs"
+                ));
+        }
+        let mut notes = Vec::new();
+        if node_needs_update {
+            notes.push(format!("Would upgrade Node {installed} -> {latest_node} (v{major}.x pin)"));
+        }
+        if !outdated_pkgs.is_empty() {
+            notes.push(format!("Would update global npm: {}", outdated_pkgs.join(", ")));
+        }
+        let after = if node_needs_update {
+            latest_node.to_string()
+        } else {
+            format!("{installed} (+{} npm)", outdated_pkgs.len())
+        };
+        return TaskResult::new("nodejs", "runtimes", "Node.js LTS & global npm", Status::Available)
+            .with_before_after(&installed, after)
+            .with_notes(notes);
+    }
 
     // Run node -v, nodejs.org index fetch, and npm outdated -g concurrently!
     let (cur_p, (idx_res, npm_out_opt)) = io_join(
@@ -584,10 +750,28 @@ pub fn task_uv_and_python(ctx: &RunContext) -> TaskResult {
             || ctx.run(&[&uv_s, "self", "update", "--dry-run"], 30.0),
             || ctx.run(&[&uv_s, "python", "list", "--managed-python"], 30.0),
         );
+        if dry_self.code != 0 {
+            return TaskResult::new("uv-python", "runtimes", "uv & managed Python", Status::Failed)
+                .with_before_after(&cur_uv, &cur_uv)
+                .with_error(format!(
+                    "uv self update --dry-run failed (rc={}): {}",
+                    dry_self.code,
+                    snip(&dry_self.stderr, 160)
+                ));
+        }
+        if plist.code != 0 {
+            return TaskResult::new("uv-python", "runtimes", "uv & managed Python", Status::Failed)
+                .with_before_after(&cur_uv, &cur_uv)
+                .with_error(format!(
+                    "uv python list failed (rc={}): {}",
+                    plist.code,
+                    snip(&plist.stderr, 160)
+                ));
+        }
         let combined = format!("{}\n{}", dry_self.stdout, dry_self.stderr).to_ascii_lowercase();
         let needs_uv = combined.contains("would update");
         let mut py_avail = Vec::new();
-        if plist.code == 0 {
+        {
             for (minor, sym) in &managed_links {
                 let Ok(real) = fs::canonicalize(sym) else {
                     continue;

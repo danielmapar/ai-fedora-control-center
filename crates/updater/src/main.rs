@@ -400,7 +400,13 @@ fn run_main(args: CliArgs) -> i32 {
         Arc::clone(&console),
         args.dry_run,
     );
-    let http = HttpClient::new();
+    let xdg_cache_root = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| hp.home.join(".cache"));
+    let http_cache_path = xdg_cache_root.join("ai-control").join("http-cache.json");
+    let allow_cache_write = stream_mode || !args.dry_run;
+    let http = HttpClient::new_configured(args.dry_run, Some(http_cache_path), allow_cache_write);
     let ctx = Arc::new(RunContext::new(
         args.clone(),
         hp.clone(),
@@ -578,6 +584,8 @@ fn run_main(args: CliArgs) -> i32 {
         out
     };
 
+    ctx.http.flush_cache();
+
     let disk_before = disk_before_shared
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -645,7 +653,12 @@ fn run_main(args: CliArgs) -> i32 {
     if args.json_stdout && !stream_mode
         && let Ok(pretty) = serde_json::to_string_pretty(&report)
     {
-        println!("{pretty}");
+        let mut out = io::stdout().lock();
+        if let Err(e) = writeln!(out, "{pretty}") {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                return EXIT_OK;
+            }
+        }
     }
 
     let failed_cnt = report

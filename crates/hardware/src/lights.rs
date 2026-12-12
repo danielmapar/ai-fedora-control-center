@@ -8,15 +8,16 @@
 //!   2. **Alienware AW-ELC chassis controller** (`VID 0x187C`, `PID 0x0550`, AlienFX API_V4,
 //!      34-byte HID OUTPUT reports) — Tron ring / lid logo LEDs + per-power-state power button.
 //!
-//! Because `ai-controld` runs as root and accepts only allowlisted lighting commands over
-//! `/run/ai-control/daemon.sock`, the keyboard hidraw node never needs to be exposed to
-//! unprivileged desktop processes (preserving keystroke isolation).
+//! Re-verifies sysfs VID/PID/report_descriptor identity before every HID write so USB hotplug
+//! renumbering can never address the wrong `/dev/hidraw*` node, and runs HID writes on an
+//! isolated latest-wins background worker so HID sleeps never block the 350ms thermal loop.
 
 use crate::protocol::{LightsConfig, LightsTelemetry, parse_rgb};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -103,6 +104,29 @@ pub fn build_chassis_packet(payload: &[u8], mods: &[(usize, &[u8])]) -> [u8; CHA
     buf
 }
 
+fn is_kbd_hidraw_dir(sys_dir: &Path) -> bool {
+    let Ok(uevent_raw) = fs::read_to_string(sys_dir.join("device/uevent")) else {
+        return false;
+    };
+    if !uevent_raw.to_ascii_uppercase().contains(KBD_VID_HEX) {
+        return false;
+    }
+    let Ok(rdesc) = fs::read(sys_dir.join("device/report_descriptor")) else {
+        return false;
+    };
+    let has_usage = rdesc.windows(2).any(|w| w == [0x09, 0xCC]);
+    let has_rep = rdesc.windows(2).any(|w| w == [0x85, 0xCC]);
+    has_usage && has_rep
+}
+
+fn is_chassis_hidraw_dir(sys_dir: &Path) -> bool {
+    let Ok(uevent_raw) = fs::read_to_string(sys_dir.join("device/uevent")) else {
+        return false;
+    };
+    let uevent = uevent_raw.to_ascii_uppercase();
+    uevent.contains(CHASSIS_VID_HEX) && uevent.contains(CHASSIS_PID_HEX)
+}
+
 impl LightsController {
     pub fn new(roots: HidRoots, dry_run: bool) -> Self {
         let mut ctrl = Self {
@@ -113,6 +137,14 @@ impl LightsController {
         };
         ctrl.refresh_devices();
         ctrl
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    pub fn has_any_device(&self) -> bool {
+        self.keyboard_dev.is_some() || self.chassis_dev.is_some()
     }
 
     pub fn refresh_devices(&mut self) {
@@ -129,27 +161,24 @@ impl LightsController {
             let Some(name) = d.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Ok(uevent_raw) = fs::read_to_string(d.join("device/uevent")) else {
-                continue;
-            };
-            let uevent = uevent_raw.to_ascii_uppercase();
-
-            if self.keyboard_dev.is_none() && uevent.contains(KBD_VID_HEX) {
-                if let Ok(rdesc) = fs::read(d.join("device/report_descriptor")) {
-                    let has_usage = rdesc.windows(2).any(|w| w == [0x09, 0xCC]);
-                    let has_rep = rdesc.windows(2).any(|w| w == [0x85, 0xCC]);
-                    if has_usage && has_rep {
-                        self.keyboard_dev = Some(self.roots.dev_root.join(name));
-                    }
-                }
+            if self.keyboard_dev.is_none() && is_kbd_hidraw_dir(&d) {
+                self.keyboard_dev = Some(self.roots.dev_root.join(name));
             }
-
-            if self.chassis_dev.is_none()
-                && uevent.contains(CHASSIS_VID_HEX)
-                && uevent.contains(CHASSIS_PID_HEX)
-            {
+            if self.chassis_dev.is_none() && is_chassis_hidraw_dir(&d) {
                 self.chassis_dev = Some(self.roots.dev_root.join(name));
             }
+        }
+    }
+
+    fn verify_device_identity(&self, dev: &Path, is_kbd: bool) -> bool {
+        let Some(name) = dev.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let sys_dir = self.roots.sys_hidraw.join(name);
+        if is_kbd {
+            is_kbd_hidraw_dir(&sys_dir)
+        } else {
+            is_chassis_hidraw_dir(&sys_dir)
         }
     }
 
@@ -178,10 +207,18 @@ impl LightsController {
     }
 
     pub fn apply(&mut self, cfg: &LightsConfig) -> Result<String, String> {
-        if self.keyboard_dev.is_none() && self.chassis_dev.is_none() {
+        let kbd_stale = self
+            .keyboard_dev
+            .as_ref()
+            .is_some_and(|p| !self.verify_device_identity(p, true));
+        let ch_stale = self
+            .chassis_dev
+            .as_ref()
+            .is_some_and(|p| !self.verify_device_identity(p, false));
+        if kbd_stale || ch_stale || (!self.has_any_device()) {
             self.refresh_devices();
         }
-        if self.keyboard_dev.is_none() && self.chassis_dev.is_none() {
+        if !self.has_any_device() {
             return Err("no AlienFX RGB HID controllers found".into());
         }
 
@@ -208,21 +245,36 @@ impl LightsController {
         let mut applied = Vec::new();
 
         if let Some(kbd_path) = self.keyboard_dev.clone() {
-            match apply_keyboard(&kbd_path, cfg, c1, c2) {
-                Ok(()) => applied.push("keyboard"),
-                Err(e) => errs.push(format!("keyboard: {e}")),
+            if !self.verify_device_identity(&kbd_path, true) {
+                errs.push("keyboard: hidraw identity changed before write".to_string());
+            } else {
+                match apply_keyboard(&kbd_path, cfg, c1, c2) {
+                    Ok(()) => applied.push("keyboard"),
+                    Err(e) => errs.push(format!("keyboard: {e}")),
+                }
             }
         }
 
         if let Some(ch_path) = self.chassis_dev.clone() {
-            match apply_chassis(&ch_path, cfg, c1) {
-                Ok(()) => applied.push("chassis"),
-                Err(e) => errs.push(format!("chassis: {e}")),
+            if !self.verify_device_identity(&ch_path, false) {
+                errs.push("chassis: hidraw identity changed before write".to_string());
+            } else {
+                match apply_chassis(&ch_path, cfg, c1) {
+                    Ok(()) => applied.push("chassis"),
+                    Err(e) => errs.push(format!("chassis: {e}")),
+                }
             }
         }
 
-        if applied.is_empty() && !errs.is_empty() {
-            return Err(errs.join("; "));
+        if !errs.is_empty() {
+            if applied.is_empty() {
+                return Err(errs.join("; "));
+            }
+            return Err(format!(
+                "partial lighting failure ({} ok; failed: {})",
+                applied.join(" + "),
+                errs.join("; ")
+            ));
         }
 
         let stealth = (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
@@ -241,12 +293,171 @@ impl LightsController {
     }
 }
 
+/// Non-blocking latest-wins background HID lighting queue so 115-150ms HID sleeps
+/// never hold `ControlEngine`'s main mutex or stall the 350ms Thermal Guard loop.
+struct LightsQueueState {
+    pending: Option<LightsConfig>,
+    stopped: bool,
+    last_error: Option<String>,
+    snapshot_meta: LightsTelemetry,
+}
+
+pub struct LightsWorker {
+    queue: Arc<(Mutex<LightsQueueState>, Condvar)>,
+    dry_run: bool,
+    has_devices: bool,
+    _handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LightsWorker {
+    pub fn spawn<F>(roots: HidRoots, dry_run: bool, on_complete: F) -> Self
+    where
+        F: Fn(Result<String, String>, LightsTelemetry) + Send + 'static,
+    {
+        let mut ctrl = LightsController::new(roots, dry_run);
+        let has_devices = ctrl.has_any_device();
+        let initial_meta = ctrl.telemetry(&LightsConfig::default());
+        let queue = Arc::new((
+            Mutex::new(LightsQueueState {
+                pending: None,
+                stopped: false,
+                last_error: None,
+                snapshot_meta: initial_meta,
+            }),
+            Condvar::new(),
+        ));
+
+        let handle = if dry_run {
+            None
+        } else {
+            let q_bg = Arc::clone(&queue);
+            thread::Builder::new()
+                .name("ac-lights".into())
+                .spawn(move || {
+                    loop {
+                        let next_cfg = {
+                            let (lock, cv) = &*q_bg;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.pending.is_none() && !st.stopped {
+                                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.stopped {
+                                break;
+                            }
+                            st.pending.take()
+                        };
+                        if let Some(cfg) = next_cfg {
+                            let res = ctrl.apply(&cfg);
+                            let meta = ctrl.telemetry(&cfg);
+                            {
+                                let (lock, _) = &*q_bg;
+                                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                st.last_error = res.as_ref().err().cloned();
+                                st.snapshot_meta = meta.clone();
+                            }
+                            on_complete(res, meta);
+                        }
+                    }
+                })
+                .ok()
+        };
+
+        Self {
+            queue,
+            dry_run,
+            has_devices,
+            _handle: handle,
+        }
+    }
+
+    pub fn telemetry(&self, cfg: &LightsConfig) -> LightsTelemetry {
+        let (lock, _) = &*self.queue;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stealth_off = (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
+            || cfg.brightness == 0;
+        LightsTelemetry {
+            available: st.snapshot_meta.available,
+            keyboard_present: st.snapshot_meta.keyboard_present,
+            chassis_present: st.snapshot_meta.chassis_present,
+            keyboard_device: st.snapshot_meta.keyboard_device.clone(),
+            chassis_device: st.snapshot_meta.chassis_device.clone(),
+            mode: cfg.mode,
+            color1: cfg.color1.clone(),
+            color2: cfg.color2.clone(),
+            brightness: cfg.brightness,
+            speed: cfg.speed,
+            keyboard_on: cfg.keyboard_on,
+            chassis_on: cfg.chassis_on,
+            power_btn_on: cfg.power_btn_on,
+            stealth_off,
+            managed: cfg.managed,
+        }
+    }
+
+    pub fn submit(&self, cfg: LightsConfig) -> Result<String, String> {
+        // Validate RGB eagerly so invalid colors fail synchronously.
+        let _ = parse_rgb(&cfg.color1)?;
+        if cfg.mode.uses_two_colors() {
+            let _ = parse_rgb(&cfg.color2)?;
+        }
+        if !self.has_devices && self.dry_run {
+            return Err("no AlienFX RGB HID controllers found".into());
+        }
+        if self.dry_run {
+            return Ok(format!(
+                "Dry-run: RGB {} #{} {}% (kbd={}, chassis={}, power={})",
+                cfg.mode.as_str(),
+                cfg.color1,
+                cfg.brightness,
+                cfg.keyboard_on,
+                cfg.chassis_on,
+                cfg.power_btn_on
+            ));
+        }
+
+        let summary = if (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
+            || cfg.brightness == 0
+        {
+            "Lights Stealth Off".to_string()
+        } else {
+            format!(
+                "Lights {} #{} {}%",
+                cfg.mode.as_str(),
+                cfg.color1,
+                cfg.brightness
+            )
+        };
+
+        let (lock, cv) = &*self.queue;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = Some(cfg);
+        cv.notify_one();
+        Ok(summary)
+    }
+
+    pub fn stop(&self) {
+        let (lock, cv) = &*self.queue;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for LightsWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn kbd_sfeature(fd: libc::c_int, payload: &[u8]) -> Result<(), String> {
     let mut buf = build_kbd_feature_packet(payload);
     // SAFETY: `fd` is an open hidraw file descriptor and `buf` is a 64-byte writable buffer.
     let rc = unsafe { libc::ioctl(fd, HIDIOCSFEATURE_64, buf.as_mut_ptr()) };
     if rc < 0 {
-        Err(format!("HIDIOCSFEATURE failed: {}", std::io::Error::last_os_error()))
+        Err(format!(
+            "HIDIOCSFEATURE failed: {}",
+            std::io::Error::last_os_error()
+        ))
     } else {
         Ok(())
     }
@@ -359,7 +570,11 @@ fn apply_keyboard(
     kbd_brightness(fd, cfg.brightness)
 }
 
-fn chassis_write(file: &mut std::fs::File, payload: &[u8], mods: &[(usize, &[u8])]) -> Result<(), String> {
+fn chassis_write(
+    file: &mut std::fs::File,
+    payload: &[u8],
+    mods: &[(usize, &[u8])],
+) -> Result<(), String> {
     let pkt = build_chassis_packet(payload, mods);
     file.write_all(&pkt)
         .map_err(|e| format!("chassis hidraw write failed: {e}"))?;

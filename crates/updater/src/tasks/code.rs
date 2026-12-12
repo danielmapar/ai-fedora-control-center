@@ -180,8 +180,9 @@ fn batch_github_graphql_remotes(
         found
     };
 
-    let mid = targets.len() / 2;
-    let (a, b) = if targets.len() >= 8 {
+    // Single `gh api graphql` batch for up to 35 repos (avoids 2x Go CLI startups)
+    let (a, b) = if targets.len() > 35 {
+        let mid = targets.len() / 2;
         io_join(|| run_chunk(&targets[..mid]), || run_chunk(&targets[mid..]))
     } else {
         (run_chunk(&targets), Vec::new())
@@ -215,6 +216,7 @@ fn run_git_remote(
     args: &[&str],
     timeout: f64,
 ) -> crate::sys::CmdOutput {
+    let mux = " -o ControlMaster=auto -o ControlPersist=30 -o ControlPath=/tmp/ac-ssh-%C";
     let ssh_cmd = match read_repo_custom_ssh_cmd(repo) {
         Some(existing) => {
             let mut s = existing;
@@ -224,9 +226,12 @@ fn run_git_remote(
             if !s.contains("ConnectTimeout=") {
                 s.push_str(" -o ConnectTimeout=6");
             }
+            if !s.contains("ControlMaster=") {
+                s.push_str(mux);
+            }
             s
         }
-        None => "ssh -o BatchMode=yes -o ConnectTimeout=6".to_string(),
+        None => format!("ssh -o BatchMode=yes -o ConnectTimeout=6{mux}"),
     };
     let cfg_arg = format!("core.sshCommand={ssh_cmd}");
     let mut argv = vec!["git", "-C", repo_s, "-c", &cfg_arg];
@@ -238,7 +243,7 @@ fn update_single_repo(
     ctx: &RunContext,
     repo: &Path,
     gql_remote: Option<&GraphQlRemoteInfo>,
-    precomputed_dirty: Option<usize>,
+    precomputed_dirty: Option<Result<usize, String>>,
 ) -> (String, Status, String, bool) {
     let comm_dir = ctx.hp.sigtunnel.join("community-repositories");
     let label = if repo == ctx.hp.oh_my_zsh {
@@ -278,28 +283,62 @@ fn update_single_repo(
 
     if ctx.dry_run {
         // Fast path: if batched GitHub GraphQL already resolved default branch + remote SHA,
-        // reuse the concurrently-computed `git status --porcelain` count (zero SSH handshakes, zero wait)!
+        // reuse the concurrently-computed `git status --porcelain` result (zero SSH handshakes)!
         let (def_branch, rem_sha, dirty_cnt) = if let Some(gql) = gql_remote {
-            let dirty_cnt = precomputed_dirty.unwrap_or_else(|| {
-                let st = ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0);
-                st.stdout.lines().filter(|l| !l.trim().is_empty()).count()
-            });
+            let dirty_cnt = match precomputed_dirty {
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
+                    return (label, Status::Failed, format!("git status failed: {e}"), true);
+                }
+                None => {
+                    let st = ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0);
+                    if st.code != 0 {
+                        return (
+                            label,
+                            Status::Failed,
+                            format!("git status failed (rc={}): {}", st.code, snip(&st.stderr, 100)),
+                            true,
+                        );
+                    }
+                    st.stdout.lines().filter(|l| !l.trim().is_empty()).count()
+                }
+            };
             (gql.default_branch.clone(), gql.branch_sha.clone(), dirty_cnt)
         } else {
-            // Fallback: run remote `git ls-remote` AND local `git status --porcelain` simultaneously!
+            // Fallback: reuse precomputed_dirty if available; otherwise run `ls-remote` + `status` in parallel!
             let ref_spec = format!("refs/heads/{branch}");
-            let (f, st) = io_join(
-                || {
-                    let mut res = run_git_remote(
+            let (f, dirty_res) = if let Some(pd) = precomputed_dirty {
+                let mut res = run_git_remote(
+                    ctx,
+                    repo,
+                    &repo_s,
+                    &["ls-remote", "--symref", "origin", "HEAD", &ref_spec],
+                    10.0,
+                );
+                if res.code != 0 && res.stderr.to_ascii_lowercase().contains("banner exchange") {
+                    thread::sleep(Duration::from_millis(800));
+                    res = run_git_remote(
                         ctx,
                         repo,
                         &repo_s,
                         &["ls-remote", "--symref", "origin", "HEAD", &ref_spec],
                         10.0,
                     );
-                    if res.code != 0 {
-                        let low = res.stderr.to_ascii_lowercase();
-                        if low.contains("banner exchange") {
+                }
+                (res, pd)
+            } else {
+                let (res, st) = io_join(
+                    || {
+                        let mut res = run_git_remote(
+                            ctx,
+                            repo,
+                            &repo_s,
+                            &["ls-remote", "--symref", "origin", "HEAD", &ref_spec],
+                            10.0,
+                        );
+                        if res.code != 0
+                            && res.stderr.to_ascii_lowercase().contains("banner exchange")
+                        {
                             thread::sleep(Duration::from_millis(800));
                             res = run_git_remote(
                                 ctx,
@@ -309,19 +348,26 @@ fn update_single_repo(
                                 10.0,
                             );
                         }
-                    }
-                    res
-                },
-                || ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0),
-            );
+                        res
+                    },
+                    || ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0),
+                );
+                let dres = if st.code != 0 {
+                    Err(format!("rc={}: {}", st.code, snip(&st.stderr, 100)))
+                } else {
+                    Ok(st.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+                };
+                (res, dres)
+            };
             if f.code != 0 {
                 let low = f.stderr.to_ascii_lowercase();
                 if low.contains("permission denied")
                     || low.contains("passphrase")
                     || low.contains("sign_and_send_pubkey")
                 {
-                    let note = format!("{branch} @ {head_short} (SSH key locked; local OK)");
-                    return (label, Status::UpToDate, note, false);
+                    // Return Skipped (NOT UpToDate) so unverified SSH-locked remotes are reported honestly!
+                    let note = format!("{branch} @ {head_short} (SSH key locked; remote unchecked)");
+                    return (label, Status::Skipped, note, true);
                 }
                 return (
                     label,
@@ -330,7 +376,14 @@ fn update_single_repo(
                     true,
                 );
             }
-            let mut def_branch = read_origin_default_branch_fast(repo).unwrap_or_else(|| branch.clone());
+            let dirty_cnt = match dirty_res {
+                Ok(c) => c,
+                Err(e) => {
+                    return (label, Status::Failed, format!("git status failed: {e}"), true);
+                }
+            };
+            let mut def_branch =
+                read_origin_default_branch_fast(repo).unwrap_or_else(|| branch.clone());
             for line in f.stdout.lines() {
                 if let Some(rest) = line.strip_prefix("ref: refs/heads/")
                     && let Some(b) = rest.split_whitespace().next()
@@ -356,7 +409,6 @@ fn update_single_repo(
                     }
                 }
             }
-            let dirty_cnt = st.stdout.lines().filter(|l| !l.trim().is_empty()).count();
             (def_branch, rem_sha, dirty_cnt)
         };
 
@@ -459,6 +511,14 @@ fn update_single_repo(
         }
     });
     let st = ctx.run(&["git", "-C", &repo_s, "status", "--porcelain"], 15.0);
+    if st.code != 0 {
+        return (
+            label,
+            Status::Failed,
+            format!("git status failed (rc={}): {}", st.code, snip(&st.stderr, 100)),
+            true,
+        );
+    }
     let dirty_cnt = st.stdout.lines().filter(|l| !l.trim().is_empty()).count();
     if branch != def_branch {
         let note = if dirty_cnt > 0 {
@@ -565,7 +625,7 @@ pub fn task_git_repos(ctx: &RunContext) -> TaskResult {
                     || batch_github_graphql_remotes(ctx, &gql_owned),
                     || {
                         let q = Mutex::new(gql_candidate_repos.iter().copied());
-                        let out: Mutex<HashMap<PathBuf, usize>> =
+                        let out: Mutex<HashMap<PathBuf, Result<usize, String>>> =
                             Mutex::new(HashMap::with_capacity(gql_candidate_repos.len()));
                         let nt = gql_candidate_repos.len().clamp(1, 8);
                         thread::scope(|s| {
@@ -582,15 +642,23 @@ pub fn task_git_repos(ctx: &RunContext) -> TaskResult {
                                             &["git", "-C", &repo_s, "status", "--porcelain"],
                                             15.0,
                                         );
-                                        let cnt = st
-                                            .stdout
-                                            .lines()
-                                            .filter(|l| !l.trim().is_empty())
-                                            .count();
+                                        let res = if st.code != 0 {
+                                            Err(format!(
+                                                "rc={}: {}",
+                                                st.code,
+                                                snip(&st.stderr, 100)
+                                            ))
+                                        } else {
+                                            Ok(st
+                                                .stdout
+                                                .lines()
+                                                .filter(|l| !l.trim().is_empty())
+                                                .count())
+                                        };
                                         out_ref
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
-                                            .insert(repo.clone(), cnt);
+                                            .insert(repo.clone(), res);
                                     }
                                 });
                             }
@@ -650,7 +718,7 @@ pub fn task_git_repos(ctx: &RunContext) -> TaskResult {
                             ctx,
                             repo,
                             gql_ref.get(repo),
-                            dirty_ref.get(repo).copied(),
+                            dirty_ref.get(repo).cloned(),
                         );
                         c_ref.lock().unwrap_or_else(|e| e.into_inner()).push(res);
                     }

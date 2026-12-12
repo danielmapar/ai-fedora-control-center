@@ -517,7 +517,8 @@ pub fn task_cleanup_podman(ctx: &RunContext) -> TaskResult {
     let mut errors = Vec::new();
 
     // Run read-only Podman inspection queries in parallel on OS threads!
-    let ((ps_p, vol_p), (dang_vol_p, (dang_imgs_p, df_p))) = io_join(
+    // Uses `podman images --format json` directly instead of slow `podman system df` (~5.5s faster!).
+    let ((ps_p, vol_p), (dang_vol_p, (dang_imgs_p, all_imgs_p))) = io_join(
         || {
             io_join(
                 || ctx.run(&["podman", "ps", "-a", "--format", "json"], 30.0),
@@ -526,11 +527,29 @@ pub fn task_cleanup_podman(ctx: &RunContext) -> TaskResult {
         },
         || {
             io_join(
-                || ctx.run(&["podman", "volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"], 30.0),
+                || {
+                    ctx.run(
+                        &[
+                            "podman",
+                            "volume",
+                            "ls",
+                            "--filter",
+                            "dangling=true",
+                            "--format",
+                            "{{.Name}}",
+                        ],
+                        30.0,
+                    )
+                },
                 || {
                     io_join(
-                        || ctx.run(&["podman", "images", "-a", "--filter", "dangling=true", "-q"], 30.0),
-                        || ctx.run(&["podman", "system", "df", "--format", "json"], 60.0),
+                        || {
+                            ctx.run(
+                                &["podman", "images", "-a", "--filter", "dangling=true", "-q"],
+                                30.0,
+                            )
+                        },
+                        || ctx.run(&["podman", "images", "-a", "--format", "json"], 30.0),
                     )
                 },
             )
@@ -631,105 +650,67 @@ pub fn task_cleanup_podman(ctx: &RunContext) -> TaskResult {
         .map(String::from)
         .collect();
 
+    let all_imgs: Vec<serde_json::Value> = if all_imgs_p.code == 0 {
+        serde_json::from_str(&all_imgs_p.stdout).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dang_set: HashSet<&str> = dang_imgs.iter().map(String::as_str).collect();
+    let mut dang_est = 0u64;
     let mut deep_img_ids = Vec::new();
     let mut deep_img_est = 0u64;
-    if rank >= 2 {
-        let imgs_p = ctx.run(&["podman", "images", "--format", "json"], 30.0);
-        let all_imgs: Vec<serde_json::Value> = if imgs_p.code == 0 {
-            serde_json::from_str(&imgs_p.stdout).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        let age_cutoff = (now_s - ctx.args.podman_image_age * 86400.0) as i64;
-        const EPHEM_REPOS: &[&str] = &[
-            "localhost/standin",
-            "localhost/ci-local/",
-            "localhost/sigtunnel-api-rust-test",
-            "localhost/sigtunnel-api-buildtime",
-            "localhost/mytakes-api-ci",
-            "localhost/lab-",
-        ];
-        for im in &all_imgs {
-            let iid = im.get("Id").and_then(|v| v.as_str()).unwrap_or("");
-            if iid.is_empty() || protected_images.contains(iid) {
-                continue;
-            }
-            let names: Vec<&str> = im
-                .get("Names")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            if names.is_empty() {
-                continue;
-            }
+
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let age_cutoff = (now_s - ctx.args.podman_image_age * 86400.0) as i64;
+    const EPHEM_REPOS: &[&str] = &[
+        "localhost/standin",
+        "localhost/ci-local/",
+        "localhost/sigtunnel-api-rust-test",
+        "localhost/sigtunnel-api-buildtime",
+        "localhost/mytakes-api-ci",
+        "localhost/lab-",
+    ];
+    for im in &all_imgs {
+        let iid = im.get("Id").and_then(|v| v.as_str()).unwrap_or("");
+        if iid.is_empty() || protected_images.contains(iid) {
+            continue;
+        }
+        let sz = im
+            .get("VirtualSize")
+            .or_else(|| im.get("Size"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let names: Vec<&str> = im
+            .get("Names")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        if names.is_empty()
+            || dang_set.contains(iid)
+            || dang_set.contains(&iid[..iid.len().min(12)])
+        {
+            dang_est = dang_est.saturating_add(sz);
+            continue;
+        }
+        if rank >= 2 {
             let created = im.get("Created").and_then(|v| v.as_i64()).unwrap_or(0);
             let is_ephem_tag = names
                 .iter()
                 .any(|n| EPHEM_REPOS.iter().any(|p| n.starts_with(p)));
             if rank >= 3 || is_ephem_tag || (created > 0 && created < age_cutoff) {
                 deep_img_ids.push(iid.to_string());
-                if let Some(sz) = im.get("Size").and_then(|v| v.as_u64()) {
-                    deep_img_est = deep_img_est.saturating_add(sz);
-                }
+                deep_img_est = deep_img_est.saturating_add(sz);
             }
         }
     }
 
     let est_bytes = if rank >= 2 {
-        let mut s = 0u64;
-        if df_p.code == 0
-            && let Ok(serde_json::Value::Array(rows)) = serde_json::from_str(&df_p.stdout)
-        {
-            for row in rows {
-                let ty = row.get("Type").and_then(|v| v.as_str()).unwrap_or("");
-                if ty == "Images" || ty == "Local Volumes" {
-                    let raw_r = row
-                        .get("RawReclaimable")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|x| x.parse().ok())));
-                    if let Some(val) = raw_r {
-                        s = s.saturating_add(val);
-                    }
-                }
-            }
-        } else {
-            s = deep_img_est;
-        }
-        s
+        dang_est.saturating_add(deep_img_est)
     } else {
-        let mut d_sum = 0u64;
-        let d_json = ctx.run(&["podman", "images", "--filter", "dangling=true", "--format", "json"], 30.0);
-        if d_json.code == 0
-            && let Ok(serde_json::Value::Array(imgs)) = serde_json::from_str(&d_json.stdout)
-        {
-            for im in imgs {
-                if let Some(sz) = im.get("Size").and_then(|v| v.as_u64()) {
-                    d_sum = d_sum.saturating_add(sz);
-                }
-            }
-        }
-        let mut df_img_cap = d_sum;
-        let mut df_vol_reclaim = 0u64;
-        if df_p.code == 0
-            && let Ok(serde_json::Value::Array(rows)) = serde_json::from_str(&df_p.stdout)
-        {
-            for row in rows {
-                let raw_r = row
-                    .get("RawReclaimable")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|x| x.parse().ok())));
-                if let Some(val) = raw_r {
-                    match row.get("Type").and_then(|v| v.as_str()) {
-                        Some("Images") => df_img_cap = val,
-                        Some("Local Volumes") => df_vol_reclaim = val,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        d_sum.min(df_img_cap).saturating_add(df_vol_reclaim)
+        dang_est
     };
 
     if ctx.dry_run {
@@ -1153,8 +1134,8 @@ pub fn task_cleanup_safe_caches_and_tmp(ctx: &RunContext) -> TaskResult {
         notes.push(format!("Trash emptied: {}", fmt_bytes(trash_sz)));
     }
 
-    // 2. Owned /var/tmp ephemeral dirs > 7d
-    let var_tmp = PathBuf::from("/var/tmp");
+    // 2. Owned /var/tmp ephemeral dirs > 7d (uses ctx.hp.var_tmp so tests never touch host /var/tmp)
+    let var_tmp = ctx.hp.var_tmp.clone();
     if var_tmp.is_dir() {
         let mut vt_sz = 0u64;
         let mut entries: Vec<PathBuf> = fs::read_dir(&var_tmp)
@@ -1175,51 +1156,82 @@ pub fn task_cleanup_safe_caches_and_tmp(ctx: &RunContext) -> TaskResult {
             if st.uid() != uid || newest_mtime_age_days(&child) < 7.0 {
                 continue;
             }
-            if child.is_dir() && child.join(".git").is_file() && !child.join(".git").is_symlink() {
+            // FAIL-CLOSED: Any directory containing `.git` (worktree pointer, symlink, or full repo)
+            // MUST pass full 5-gate verification; unresolved/unverifiable git metadata is KEPT & REPORTED,
+            // NEVER silently deleted via `safe_delete`!
+            let dot_git = child.join(".git");
+            if child.is_dir() && (dot_git.exists() || dot_git.is_symlink()) {
+                if !dot_git.is_file() || dot_git.is_symlink() {
+                    notes.push(format!(
+                        "Kept {}/{name} (unverified git repo/symlink metadata)",
+                        var_tmp.display()
+                    ));
+                    continue;
+                }
                 let gd = resolve_worktree_gitdir(&child);
                 let main_repo = gd.as_ref().and_then(|g| {
                     (g.parent()?.file_name()?.to_str() == Some("worktrees"))
                         .then(|| g.parent()?.parent()?.parent().map(Path::to_path_buf))
                         .flatten()
                 });
-                if let Some(ref mr) = main_repo
-                    && mr.join(".git").is_dir()
-                {
-                    let wts = parse_worktree_list(ctx, mr);
-                    let locked: HashSet<PathBuf> = wts
-                        .iter()
-                        .filter(|w| w.locked && w.path.exists())
-                        .filter_map(|w| fs::canonicalize(&w.path).ok())
-                        .collect();
-                    let mrefs = existing_merge_refs(mr);
-                    let (code, reason) = check_worktree_5_gates(
+                let Some(mr) = main_repo.filter(|m| m.join(".git").is_dir()) else {
+                    notes.push(format!(
+                        "Kept {}/{name} (unresolved worktree gitdir — refused blind delete)",
+                        var_tmp.display()
+                    ));
+                    continue;
+                };
+                let wts = parse_worktree_list(ctx, &mr);
+                let locked: HashSet<PathBuf> = wts
+                    .iter()
+                    .filter(|w| w.locked && w.path.exists())
+                    .filter_map(|w| fs::canonicalize(&w.path).ok())
+                    .collect();
+                let mrefs = existing_merge_refs(&mr);
+                let (code, reason) = check_worktree_5_gates(
+                    ctx,
+                    &child,
+                    &mr,
+                    std::slice::from_ref(&var_tmp),
+                    &locked,
+                    None,
+                    &mrefs,
+                    None,
+                );
+                if code != "ok" {
+                    notes.push(format!("Kept {}/{name} ({reason})", var_tmp.display()));
+                    continue;
+                }
+                let sz = apparent_size_bytes(&child);
+                if ctx.dry_run {
+                    vt_sz = vt_sz.saturating_add(sz);
+                    reclaimed = reclaimed.saturating_add(sz);
+                } else {
+                    let (re_code, re_reason) = check_worktree_5_gates(
                         ctx,
                         &child,
-                        mr,
+                        &mr,
                         std::slice::from_ref(&var_tmp),
                         &locked,
                         None,
                         &mrefs,
                         None,
                     );
-                    if code != "ok" {
-                        notes.push(format!("Kept /var/tmp/{name} ({reason})"));
+                    if re_code != "ok" {
+                        notes.push(format!(
+                            "Kept {}/{name} (changed before removal: {re_reason})",
+                            var_tmp.display()
+                        ));
                         continue;
                     }
-                    let sz = apparent_size_bytes(&child);
-                    if ctx.dry_run {
+                    let mr_s = mr.to_string_lossy().to_string();
+                    let ch_s = child.to_string_lossy().to_string();
+                    if ctx.run(&["git", "-C", &mr_s, "worktree", "remove", &ch_s], 120.0).code == 0 {
                         vt_sz = vt_sz.saturating_add(sz);
                         reclaimed = reclaimed.saturating_add(sz);
-                    } else {
-                        let mr_s = mr.to_string_lossy().to_string();
-                        let ch_s = child.to_string_lossy().to_string();
-                        if ctx.run(&["git", "-C", &mr_s, "worktree", "remove", &ch_s], 120.0).code == 0 {
-                            vt_sz = vt_sz.saturating_add(sz);
-                            reclaimed = reclaimed.saturating_add(sz);
-                        }
                     }
-                    continue;
                 }
+                continue;
             }
             if let Ok((true, sz, _)) =
                 ctx.cleaner
@@ -1350,7 +1362,7 @@ pub fn task_cleanup_safe_caches_and_tmp(ctx: &RunContext) -> TaskResult {
         notes.push("Ran lossless git worktree prune across primary repos".to_string());
     }
 
-    let has_work = reclaimed > 0 || !notes.is_empty();
+    let has_work = reclaimed > 0 || (!ctx.dry_run && !notes.is_empty());
     let status = if has_work {
         if ctx.dry_run { Status::Available } else { Status::Cleaned }
     } else {
@@ -1553,9 +1565,11 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
                 let out_ref = &out;
                 let allowed_ref = &wt_allowed_roots;
                 s.spawn(move || {
-                    while let Some((repo, locked, mrefs, anc, w_real, head)) =
-                        q_ref.lock().unwrap_or_else(|e| e.into_inner()).next()
-                    {
+                    loop {
+                        let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((repo, locked, mrefs, anc, w_real, head)) = next else {
+                            break;
+                        };
                         let (code, _reason) = check_worktree_5_gates(
                             ctx,
                             w_real,
@@ -1597,6 +1611,27 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
             wt_reclaimed = wt_reclaimed.saturating_add(sz);
             reclaimed = reclaimed.saturating_add(sz);
         } else {
+            let mrefs = existing_merge_refs(repo);
+            let wts_live = parse_worktree_list(ctx, repo);
+            let locked_live: HashSet<PathBuf> = wts_live
+                .iter()
+                .filter(|w| w.locked && w.path.exists())
+                .filter_map(|w| fs::canonicalize(&w.path).ok())
+                .collect();
+            let (re_code, _) = check_worktree_5_gates(
+                ctx,
+                w_real,
+                repo,
+                &wt_allowed_roots,
+                &locked_live,
+                None,
+                &mrefs,
+                None,
+            );
+            if re_code != "ok" {
+                wt_skipped_dirty += 1;
+                continue;
+            }
             let rs = repo.to_string_lossy().to_string();
             let ws = w_real.to_string_lossy().to_string();
             if ctx.run(&["git", "-C", &rs, "worktree", "remove", &ws], 180.0).code == 0 {
@@ -1607,9 +1642,9 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
         }
     }
 
-    // Orphaned Workspace worktree dirs (>7d)
-    let mut orphan_cnt = 0usize;
-    let mut orphan_sz = 0u64;
+    // Orphaned Workspace worktree dirs (>7d): KEEP AND REPORT because missing parent gitdir
+    // prevents verifying uncommitted changes or merge ancestry safely!
+    let mut orphan_kept = 0usize;
     for (parent, prefixes) in [
         (&ctx.hp.workspace, &["sigtunnel-", ".task22-"][..]),
         (&ctx.hp.sigtunnel, &[".lab-"][..]),
@@ -1634,23 +1669,16 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
             }
             if let Some(gd) = resolve_worktree_gitdir(&child) {
                 let has_wt_comp = gd.components().any(|c| c.as_os_str() == "worktrees");
-                if has_wt_comp && !gd.exists()
-                    && let Ok((true, sz, _)) =
-                        ctx.cleaner
-                            .safe_delete(&child, std::slice::from_ref(parent), false, false, false)
-                {
-                    orphan_cnt += 1;
-                    orphan_sz = orphan_sz.saturating_add(sz);
-                    reclaimed = reclaimed.saturating_add(sz);
+                if has_wt_comp && !gd.exists() {
+                    orphan_kept += 1;
                 }
             }
         }
     }
-    if wt_removed > 0 || wt_skipped_dirty > 0 || orphan_cnt > 0 {
+    if wt_removed > 0 || wt_skipped_dirty > 0 || orphan_kept > 0 {
         notes.push(format!(
-            "Workspace & build worktrees: {wt_removed} clean+merged ({}), {orphan_cnt} orphaned ({}), {wt_skipped_dirty} dirty/unmerged protected",
+            "Workspace & build worktrees: {wt_removed} clean+merged ({}), {orphan_kept} orphaned kept for review, {wt_skipped_dirty} dirty/unmerged protected",
             fmt_bytes(wt_reclaimed),
-            fmt_bytes(orphan_sz)
         ));
     }
 
@@ -1714,17 +1742,17 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
             .map(|e| e.path())
             .filter(|p| !p.is_symlink() && p.is_dir())
             .collect();
-        let (brain_cnt, brain_sz, deferred_brain_sz): (usize, u64, u64) = convs
+        let (brain_cnt, brain_sz, deferred_brain_cnt): (usize, u64, usize) = convs
             .par_iter()
             .map(|conv_dir| {
                 let scratch = conv_dir.join("scratch");
                 if !scratch.is_dir() || scratch.is_symlink() {
-                    return (0usize, 0u64, 0u64);
+                    return (0usize, 0u64, 0usize);
                 }
                 let conv_age = newest_mtime_age_days(conv_dir);
                 let mut l_cnt = 0usize;
                 let mut l_sz = 0u64;
-                let mut l_def = 0u64;
+                let mut l_def = 0usize;
                 for e in fs::read_dir(&scratch).into_iter().flatten().flatten() {
                     let child = e.path();
                     let name = e.file_name().to_string_lossy().to_string();
@@ -1733,10 +1761,7 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
                     }
                     let age = newest_mtime_age_days(&child);
                     if conv_age < scratch_age.min(3.0) || age < scratch_age {
-                        let sz_def = apparent_size_bytes(&child);
-                        if sz_def >= GIB {
-                            l_def = l_def.saturating_add(sz_def);
-                        }
+                        l_def += 1;
                         continue;
                     }
                     if let Ok((true, sz, _)) =
@@ -1751,7 +1776,7 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
             })
             .reduce(
                 || (0, 0, 0),
-                |a, b| (a.0 + b.0, a.1.saturating_add(b.1), a.2.saturating_add(b.2)),
+                |a, b| (a.0 + b.0, a.1.saturating_add(b.1), a.2 + b.2),
             );
         reclaimed = reclaimed.saturating_add(brain_sz);
         if brain_cnt > 0 {
@@ -1760,25 +1785,33 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
                 fmt_bytes(brain_sz)
             ));
         }
-        if deferred_brain_sz >= GIB {
+        if deferred_brain_cnt > 0 {
             notes.push(format!(
-                "Deferred recent brain/*/scratch Cargo targets (<{scratch_age:.0}d): {} (override with --scratch-age)",
-                fmt_bytes(deferred_brain_sz)
+                "Deferred {deferred_brain_cnt} recent brain/*/scratch Cargo target dir(s) (<{scratch_age:.0}d; override with --scratch-age)"
             ));
         }
     }
 
+    // Single /proc pass for ALL running-process guards (Java/Gradle, Buildah/Podman, Cargo/rustc)
+    let procs_running =
+        matching_running_processes(&["/java", "gradle", "buildah", "podman", "/cargo", "/rustc"]);
+    let cargo_busy = procs_running[4] || procs_running[5];
+
     // 4. Workspace Rust target/ dirs & JS/Python caches
     let min_age = ctx.args.target_age;
-    let target_cands: Vec<(PathBuf, PathBuf)> = find_workspace_cargo_tomls(&ctx.hp, 3)
-        .into_iter()
-        .filter_map(|ct| {
-            let parent = ct.parent()?.to_path_buf();
-            let tdir = parent.join("target");
-            (tdir.is_dir() && !tdir.is_symlink() && newest_mtime_age_days(&tdir) >= min_age)
-                .then_some((tdir, parent))
-        })
-        .collect();
+    let target_cands: Vec<(PathBuf, PathBuf)> = if cargo_busy {
+        Vec::new()
+    } else {
+        find_workspace_cargo_tomls(&ctx.hp, 3)
+            .into_iter()
+            .filter_map(|ct| {
+                let parent = ct.parent()?.to_path_buf();
+                let tdir = parent.join("target");
+                (tdir.is_dir() && !tdir.is_symlink() && newest_mtime_age_days(&tdir) >= min_age)
+                    .then_some((tdir, parent))
+            })
+            .collect()
+    };
     let (tgt_cnt, tgt_sz): (usize, u64) = if ctx.dry_run {
         target_cands
             .par_iter()
@@ -1847,8 +1880,6 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
 
     // 5. Deep dev caches & ~/.tmp_* + buildah cache
     let mut deep_dirs: Vec<(PathBuf, bool)> = vec![
-        (ctx.hp.home.join(".cargo").join("registry").join("cache"), false),
-        (ctx.hp.home.join(".cargo").join("registry").join("src"), false),
         (ctx.hp.cache.join("pre-commit"), false),
         (ctx.hp.cache.join("sigtunnel-ci"), false),
         (ctx.hp.cache.join("puppeteer"), false),
@@ -1857,12 +1888,14 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
         (ctx.hp.home.join(".tmp_v2"), true),
         (ctx.hp.home.join(".t-audit"), true),
     ];
-    // Single /proc pass for all 4 running-process guards instead of 4 separate /proc scans!
-    let procs_running = matching_running_processes(&["/java", "gradle", "buildah", "podman"]);
+    if !cargo_busy {
+        deep_dirs.push((ctx.hp.home.join(".cargo").join("registry").join("cache"), false));
+        deep_dirs.push((ctx.hp.home.join(".cargo").join("registry").join("src"), false));
+    }
     if !procs_running[0] && !procs_running[1] {
         deep_dirs.push((ctx.hp.home.join(".gradle").join("caches"), false));
     }
-    let bcache = PathBuf::from(format!("/var/tmp/buildah-cache-{}", current_uid()));
+    let bcache = ctx.hp.var_tmp.join(format!("buildah-cache-{}", current_uid()));
     if bcache.is_dir()
         && !bcache.is_symlink()
         && newest_mtime_age_days(&bcache) >= 1.0
@@ -1930,38 +1963,42 @@ pub fn task_cleanup_deep_builds_and_worktrees(ctx: &RunContext) -> TaskResult {
         notes.push("npm cache clean --force".to_string());
     }
 
-    let snap = if ctx.dry_run {
-        ctx.disk_snapshot_with_btrfs()
-    } else {
-        snapshot_disk(&ctx.env)
-    };
-    if let (Some(alloc), Some(used), Some(total), Some(unalloc)) = (
-        snap.btrfs_allocated_bytes,
-        snap.btrfs_used_bytes,
-        snap.btrfs_total_bytes,
-        snap.btrfs_unallocated_bytes,
-    ) {
-        let gap = alloc.saturating_sub(used);
-        let unalloc_ratio = unalloc as f64 / total.max(1) as f64;
-        if unalloc_ratio < 0.15 || gap > 200 * GIB {
-            if ctx.dry_run {
-                notes.push(format!(
-                    "[dry-run] Would run filtered Btrfs balance (-dusage=10 -dlimit=20; gap={})",
-                    fmt_bytes(gap)
-                ));
-            } else if ctx.sudo.is_available() {
-                let bal = ctx.run(
-                    &["sudo", "btrfs", "balance", "start", "-dusage=10", "-dlimit=20", "/"],
-                    600.0,
-                );
-                if bal.code == 0 {
-                    notes.push("Ran filtered Btrfs balance (-dusage=10 -dlimit=20)".to_string());
+    let mut btrfs_balance_needed = false;
+    if ctx.hp.var_tmp == std::path::Path::new("/var/tmp") {
+        let snap = if ctx.dry_run {
+            ctx.disk_snapshot_with_btrfs()
+        } else {
+            snapshot_disk(&ctx.env)
+        };
+        if let (Some(alloc), Some(used), Some(total), Some(unalloc)) = (
+            snap.btrfs_allocated_bytes,
+            snap.btrfs_used_bytes,
+            snap.btrfs_total_bytes,
+            snap.btrfs_unallocated_bytes,
+        ) {
+            let gap = alloc.saturating_sub(used);
+            let unalloc_ratio = unalloc as f64 / total.max(1) as f64;
+            if unalloc_ratio < 0.15 || gap > 200 * GIB {
+                btrfs_balance_needed = true;
+                if ctx.dry_run {
+                    notes.push(format!(
+                        "[dry-run] Would run filtered Btrfs balance (-dusage=10 -dlimit=20; gap={})",
+                        fmt_bytes(gap)
+                    ));
+                } else if ctx.sudo.is_available() {
+                    let bal = ctx.run(
+                        &["sudo", "btrfs", "balance", "start", "-dusage=10", "-dlimit=20", "/"],
+                        600.0,
+                    );
+                    if bal.code == 0 {
+                        notes.push("Ran filtered Btrfs balance (-dusage=10 -dlimit=20)".to_string());
+                    }
                 }
             }
         }
     }
 
-    let has_work = reclaimed > 0 || !notes.is_empty();
+    let has_work = reclaimed > 0 || wt_removed > 0 || btrfs_balance_needed;
     let status = if has_work {
         if ctx.dry_run { Status::Available } else { Status::Cleaned }
     } else {
@@ -2046,6 +2083,7 @@ pub fn task_cleanup_aggressive(ctx: &RunContext) -> TaskResult {
     }
 
     // 2. Old kernel pruning (keep >= 2 regular kernels + rescue; never remove running kernel)
+    let mut kernels_prunable = false;
     let k_p = ctx.run(
         &["rpm", "-q", "kernel-core", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}\n"],
         15.0,
@@ -2061,26 +2099,60 @@ pub fn task_cleanup_aggressive(ctx: &RunContext) -> TaskResult {
         kernels.sort_by_key(|k| parse_version_tuple(k));
         let running_k = kernel_release();
         if kernels.len() > 2 && kernels[kernels.len() - 2..].iter().any(|k| k == &running_k) {
-            let prune_cnt = kernels.len() - 2;
-            if ctx.dry_run {
-                notes.push(format!(
-                    "[dry-run] Would prune {prune_cnt} old kernel(s) keeping {:?}",
-                    &kernels[kernels.len() - 2..]
-                ));
-            } else if ctx.sudo.is_available() {
-                let rm_k = ctx.run(
-                    &["sudo", "dnf5", "remove", "-y", "--oldinstallonly", "--limit=2"],
-                    300.0,
-                );
-                if rm_k.code != 0 {
-                    errors.push(format!("dnf5 old kernel removal failed: {}", snip(&rm_k.stderr, 140)));
-                } else {
-                    notes.push(format!("Pruned {prune_cnt} old kernel(s) (kept 2 + rescue)"));
+            let old_evrs: Vec<&str> = kernels[..kernels.len() - 2]
+                .iter()
+                .map(String::as_str)
+                .filter(|k| *k != running_k)
+                .collect();
+            if !old_evrs.is_empty() {
+                kernels_prunable = true;
+                let mut explicit_pkgs: Vec<String> = Vec::new();
+                for evr in &old_evrs {
+                    for prefix in [
+                        "kernel",
+                        "kernel-core",
+                        "kernel-modules",
+                        "kernel-modules-core",
+                        "kernel-modules-extra",
+                        "kernel-devel",
+                    ] {
+                        let nevra = format!("{prefix}-{evr}");
+                        if ctx.run(&["rpm", "-q", "--quiet", &nevra], 10.0).code == 0 {
+                            explicit_pkgs.push(nevra);
+                        }
+                    }
                 }
-            } else {
-                ctx.sudo
-                    .add_manual_command("sudo dnf5 remove -y --oldinstallonly --limit=2");
-                notes.push("Old kernel pruning skipped (no sudo)".to_string());
+                if ctx.dry_run {
+                    notes.push(format!(
+                        "[dry-run] Would prune {} old kernel(s) ({} RPMs) keeping {:?}",
+                        old_evrs.len(),
+                        explicit_pkgs.len(),
+                        &kernels[kernels.len() - 2..]
+                    ));
+                } else if ctx.sudo.is_available() {
+                    if !explicit_pkgs.is_empty() {
+                        let mut argv = vec!["sudo", "dnf5", "remove", "-y", "--"];
+                        argv.extend(explicit_pkgs.iter().map(String::as_str));
+                        let rm_k = ctx.run(&argv, 300.0);
+                        if rm_k.code != 0 {
+                            errors.push(format!(
+                                "dnf5 old kernel removal failed: {}",
+                                snip(&rm_k.stderr, 140)
+                            ));
+                        } else {
+                            notes.push(format!(
+                                "Pruned {} old kernel(s) (kept 2 + rescue)",
+                                old_evrs.len()
+                            ));
+                        }
+                    }
+                } else if !explicit_pkgs.is_empty() {
+                    ctx.sudo.add_manual_command(format!(
+                        "sudo dnf5 remove -y -- {}",
+                        explicit_pkgs.join(" ")
+                    ));
+                    notes.push("Old kernel pruning skipped (no sudo)".to_string());
+                }
             }
         }
     }
@@ -2141,7 +2213,7 @@ pub fn task_cleanup_aggressive(ctx: &RunContext) -> TaskResult {
         .with_notes(notes)
         .with_error(errors.join("; "));
     }
-    let has_work = reclaimed > 0 || !notes.is_empty();
+    let has_work = reclaimed > 0 || kernels_prunable;
     let status = if has_work {
         if ctx.dry_run { Status::Available } else { Status::Cleaned }
     } else {

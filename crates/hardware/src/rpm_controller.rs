@@ -1,6 +1,7 @@
 //! Independent per-fan closed-loop RPM controller.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 pub const RPM_DEADBAND: i32 = 120;
 pub const MAX_STEP_PER_TICK: i32 = 32;
@@ -12,6 +13,7 @@ pub struct RpmChannelState {
     pub commanded_boost: u8,
     pub ec_floor_active: bool,
     pub at_physical_max: bool,
+    pub last_step_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +37,37 @@ impl RpmController {
         self.channels.get(&fan)
     }
 
+    /// Rate-limited closed-loop step for the live daemon loop so rapid IPC requests
+    /// cannot double-step a fan faster than the EC spins up.
+    pub fn step_rate_limited(
+        &mut self,
+        fan: u8,
+        target_rpm: u32,
+        measured_rpm: u32,
+        current_boost: u8,
+        observed_max_rpm: u32,
+        now: Instant,
+        min_interval: Duration,
+    ) -> RpmStepResult {
+        if let Some(st) = self.channels.get(&fan)
+            && st.initialized
+            && st.last_target_rpm.abs_diff(target_rpm) < 600
+            && let Some(prev_t) = st.last_step_at
+            && now.duration_since(prev_t) < min_interval
+        {
+            return RpmStepResult {
+                next_boost: st.commanded_boost,
+                ec_floor_active: st.ec_floor_active,
+                at_physical_max: st.at_physical_max,
+            };
+        }
+        let res = self.step(fan, target_rpm, measured_rpm, current_boost, observed_max_rpm);
+        if let Some(st) = self.channels.get_mut(&fan) {
+            st.last_step_at = Some(now);
+        }
+        res
+    }
+
     pub fn step(
         &mut self,
         fan: u8,
@@ -50,7 +83,9 @@ impl RpmController {
             let ff = if target_rpm == 0 {
                 0
             } else {
-                ((target_rpm as f64 / max_rpm) * 255.0).round().clamp(0.0, 255.0) as u8
+                ((target_rpm as f64 / max_rpm) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
             };
             st.initialized = true;
             st.last_target_rpm = target_rpm;

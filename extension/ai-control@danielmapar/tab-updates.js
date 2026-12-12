@@ -1,453 +1,349 @@
-// Tab 1 — Updates: OS packages, kernel, drivers, firmware, desktop apps, AI CLIs, Workspace Git repos & Skills.
+// AI Fedora Control Center — Tab 1: Updates (calm, zero-flicker in-place 4-category view).
 
+import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 
 import {
-    ALIGN, add, clearBox, clip, fmtBytes, hbox, lbl, loadIcon, makeChip,
-    maxLevel, statusLevel, statusShort, vbox, wrapped,
+    ALIGN, add, clip, hbox, lbl, makeChip, makeDrawer, maxLevel, statusLevel,
+    statusShort, vbox, wrapped,
 } from './widgets.js';
 
-const SYSTEM_GROUPS = [
+const CATEGORIES = [
     {
-        key: 'os-drivers',
-        title: 'OS, Kernel & Drivers',
+        id: 'system',
+        title: 'System & Drivers',
         icon: 'computer-symbolic',
-        ids: ['dnf', 'akmods', 'displaylink', 'fwupd', 'needs-restarting'],
+        match: t => ['system', 'drivers'].includes(t.layer) && t.id !== 'needs-restarting',
     },
     {
-        key: 'desktop-apps',
-        title: 'Desktop & Apps',
-        icon: 'application-x-executable-symbolic',
-        ids: ['flatpak-system', 'flatpak-user', 'claude-desktop', 'gnome-extensions', 'signal', 'postman', 'kitty', 'ai-tracker'],
+        id: 'apps',
+        title: 'Apps & Runtimes',
+        icon: 'system-software-install-symbolic',
+        match: t => ['apps-rpm', 'apps-manual', 'flatpak', 'desktop', 'runtimes', 'clis'].includes(t.layer),
     },
     {
-        key: 'runtimes',
-        title: 'Toolchains & Runtimes',
-        icon: 'utilities-terminal-symbolic',
-        ids: ['rustup', 'cargo-deny', 'kani', 'verus', 'nodejs', 'uv-python', 'aws-cli', 'gcloud', 'gh', 'android-sdk'],
+        id: 'repos',
+        title: 'Git Repositories',
+        icon: 'folder-remote-symbolic',
+        match: t => t.id === 'git-repos',
+    },
+    {
+        id: 'ai',
+        title: 'AI Tools & Skills',
+        icon: 'applications-science-symbolic',
+        match: t => t.layer === 'ai-tools' || t.id === 'ai-skills' || t.id === 'ai-tracker',
     },
 ];
 
-const AI_STACK_IDS = ['claude', 'codex', 'agy', 'antigravity-ide', 'ai-memory', 'rex', 'rex-rune'];
-
-function formatOsName(raw) {
-    if (!raw)
-        return 'Fedora Linux';
-    return `${raw}`.replace(/\s*\(Workstation Edition\)/i, ' · Workstation').trim();
+function shortOs(osName) {
+    if (!osName)
+        return 'Fedora Workstation';
+    return osName
+        .replace(/^Fedora Linux\s+(\d+).*/i, 'Fedora $1')
+        .replace(/\s*\(Workstation Edition\)/i, '');
 }
 
-function getResults(snap) {
-    if (Array.isArray(snap?.results))
-        return snap.results;
-    if (Array.isArray(snap?.tasks))
-        return snap.tasks;
-    return [];
+function shortKernel(k) {
+    if (!k)
+        return '';
+    return k.replace(/\.x86_64$/, '').replace(/\.fc\d+$/, '');
 }
 
-function nonCleanupResults(snap) {
-    return getResults(snap).filter(t => t && !`${t.layer || ''}`.startsWith('cleanup') && !`${t.id || ''}`.startsWith('clean-'));
+function isCleanupLayer(layer) {
+    return typeof layer === 'string' && layer.startsWith('cleanup-');
 }
 
-function totalEstimatedReclaim(snap) {
-    const res = getResults(snap);
-    let sum = 0;
-    for (const r of res)
-        sum += Number(r?.estimated_reclaim_bytes ?? r?.estimated_bytes ?? 0);
-    return sum;
+function setChip(chip, text, level) {
+    chip.style_class = `ac-chip ac-level-${level}`;
+    const kids = chip.get_children();
+    if (kids[1])
+        kids[1].text = text;
 }
 
-function summarizeGroup(tasksById, ids, pendingSet) {
-    const present = [];
-    let pendingCount = 0;
-    for (const id of ids) {
-        if (pendingSet.has(id))
-            pendingCount++;
-        const t = tasksById.get(id);
-        if (t)
-            present.push(t);
-    }
-    if (present.length === 0 && pendingCount > 0)
-        return {level: 'idle', chip: 'Checking…', detail: 'Scanning targets…', items: []};
-    if (present.length === 0)
-        return {level: 'idle', chip: 'Idle', detail: 'Waiting for scan', items: []};
+export function createUpdatesTab({launchUpdaterTerminal, scheduleFit}) {
+    const page = vbox('ac-tab-page ac-updates', {x_expand: true});
 
-    let avail = 0;
-    let failed = 0;
-    let updated = 0;
-    let deferred = 0;
-    let activeCount = 0;
-    const highlights = [];
-    const versions = [];
+    // 1. Unified Summary Hero Card
+    const heroCard = vbox('ac-card ac-upd-hero', {x_expand: true});
+    const heroTop = hbox('ac-upd-hero-top', {x_expand: true, y_align: ALIGN.CENTER});
+    const statusDot = new St.Widget({style_class: 'ac-banner-dot', y_align: ALIGN.CENTER});
+    const heroText = vbox('ac-upd-hero-text', {x_expand: true, y_align: ALIGN.CENTER});
+    const heroTitle = lbl('Ready to check updates', 'ac-upd-title', {x_expand: true});
+    const heroSub = lbl('Fedora Workstation', 'ac-upd-sub', {x_expand: true});
+    add(heroText, heroTitle, heroSub);
 
-    for (const t of present) {
-        const st = t.status;
-        if (st === 'SKIPPED')
-            continue;
-        activeCount++;
-        if (st === 'FAILED') {
-            failed++;
-            highlights.push(`${t.name}: ${clip(t.error || 'failed', 52)}`);
-        } else if (st === 'AVAILABLE' || st === 'DEFERRED') {
-            if (st === 'AVAILABLE')
-                avail++;
-            else
-                deferred++;
-            const delta = t.after && t.after !== '-' && t.after !== t.before
-                ? `${t.before && t.before !== '-' ? `${t.before} → ` : ''}${t.after}`
-                : (t.notes?.[0] || (st === 'DEFERRED' ? 'reboot pending' : 'update ready'));
-            highlights.push(`${t.name}: ${clip(delta, 56)}`);
-        } else if (st === 'UPDATED') {
-            updated++;
-        } else if (st === 'UP_TO_DATE') {
-            const rawV = (t.after && t.after !== '-') ? t.after : ((t.before && t.before !== '-') ? t.before : '');
-            const tok = rawV.split(' ')[0];
-            const label = t.id
-                .replace('flatpak-system', 'flatpak-sys')
-                .replace('flatpak-user', 'flatpak-usr')
-                .replace('claude-desktop', 'claude-app')
-                .replace('gnome-extensions', 'gnome-ext')
-                .replace('antigravity-ide', 'agy-ide');
-            if (tok && tok !== '-' && tok.length <= 18 && versions.length < 3)
-                versions.push(`${label} ${tok}`);
-        }
-    }
-
-    if (failed > 0) {
-        return {
-            level: 'bad',
-            chip: `${failed} failed`,
-            detail: highlights[0] || `${failed} target(s) reported errors`,
-            items: highlights.slice(1, 3),
-        };
-    }
-    if (avail > 0) {
-        return {
-            level: 'warn',
-            chip: `${avail} update${avail === 1 ? '' : 's'}`,
-            detail: highlights[0] || `${avail} update(s) ready`,
-            items: highlights.slice(1, 4),
-        };
-    }
-    if (deferred > 0) {
-        return {
-            level: 'warn',
-            chip: 'Reboot',
-            detail: highlights[0] || 'Kernel or service restart pending',
-            items: highlights.slice(1, 3),
-        };
-    }
-    if (pendingCount > 0) {
-        return {
-            level: 'idle',
-            chip: 'Checking…',
-            detail: `${activeCount} checked · ${pendingCount} remaining`,
-            items: [],
-        };
-    }
-    if (updated > 0) {
-        return {
-            level: 'ok',
-            chip: `${updated} updated`,
-            detail: versions.join(' · ') || `${activeCount} targets current`,
-            items: [],
-        };
-    }
-    return {
-        level: 'ok',
-        chip: 'Current',
-        detail: versions.join(' · ') || `${activeCount} target${activeCount === 1 ? '' : 's'} up to date`,
-        items: [],
-    };
-}
-
-function summarizeGitRepos(task, pendingSet, notices) {
-    if (!task) {
-        return pendingSet.has('git-repos')
-            ? {level: 'idle', chip: 'Syncing…', detail: 'Checking Desktop/Workspace GitHub remotes…', items: []}
-            : {level: 'idle', chip: 'Idle', detail: 'Run scan to verify GitHub sync', items: []};
-    }
-    const dirtyNotices = (notices || []).filter(n => `${n}`.includes('Git repo '));
-    const notes = Array.isArray(task.notes) ? task.notes : [];
-    let level = statusLevel(task.status);
-    let chip;
-    if (task.status === 'AVAILABLE') {
-        chip = (task.after && task.after !== '-') ? clip(task.after, 16) : 'Behind';
-    } else if (task.status === 'UP_TO_DATE' && dirtyNotices.length > 0) {
-        level = 'warn';
-        chip = `${dirtyNotices.length} dirty`;
-    } else if (task.status === 'UP_TO_DATE') {
-        chip = (task.after && task.after !== '-') ? clip(task.after, 16) : 'Synced';
-    } else {
-        chip = statusShort(task.status);
-    }
-    const detail = task.error
-        ? clip(task.error, 88)
-        : (notes[0] ? clip(notes[0], 88) : `${task.before || ''} ${task.after || ''}`.trim() || 'All Workspace repos synced with origin');
-    const items = notes.slice(1, 5).map(n => clip(n, 74));
-    return {level, chip, detail, items};
-}
-
-function summarizeSkills(task, pendingSet) {
-    if (!task) {
-        return pendingSet.has('ai-skills')
-            ? {level: 'idle', chip: 'Checking…', detail: 'Auditing Claude / Codex / Gemini skill roots…', items: []}
-            : {level: 'idle', chip: 'Idle', detail: 'Run scan to verify skill roots', items: []};
-    }
-    const level = statusLevel(task.status);
-    const notes = Array.isArray(task.notes) ? task.notes : [];
-    const chip = task.status === 'UP_TO_DATE'
-        ? (task.after && task.after !== '-' ? clip(task.after, 16) : 'In Sync')
-        : statusShort(task.status);
-    const detail = task.error
-        ? clip(task.error, 88)
-        : (notes[0] ? clip(notes[0], 88) : 'All 3 agent skill roots aligned');
-    return {level, chip, detail, items: notes.slice(1, 3).map(n => clip(n, 74))};
-}
-
-export function createUpdatesTab({ext, launchUpdaterTerminal, triggerRefresh, scheduleFit}) {
-    const actor = vbox('ac-tab-page ac-updates', {x_expand: true});
-
-    let subView = 'system'; // 'system' | 'workspace'
-    let lastSnap = null;
-    let lastLoading = false;
-    let lastError = null;
-
-    // 1. Overall health banner
-    const banner = hbox('ac-banner ac-level-idle', {x_expand: true, y_align: ALIGN.CENTER});
-    const bannerDot = new St.Widget({style_class: 'ac-banner-dot', y_align: ALIGN.CENTER});
-    const bannerText = lbl('Checking machine & workspace…', 'ac-banner-text', {x_expand: true, y_align: ALIGN.CENTER});
-    const bannerPips = hbox('ac-pips', {y_align: ALIGN.CENTER});
-    add(banner, bannerDot, bannerText, bannerPips);
-
-    // 2. Host hero row (AI Tracker account-header style)
-    const hero = hbox('ac-hero', {x_expand: true, y_align: ALIGN.CENTER});
-    const avatar = new St.Bin({style_class: 'ac-avatar', x_align: ALIGN.CENTER, y_align: ALIGN.CENTER});
-    avatar.child = loadIcon(ext, {iconFile: 'updates-tab-symbolic.svg', fallbackIcons: ['software-update-available-symbolic']}, 'ac-avatar-icon');
-    const heroText = vbox('ac-hero-text', {x_expand: true, y_align: ALIGN.CENTER});
-    const osLabel = lbl('Fedora Linux · Workstation', 'ac-hero-name');
-    const heroMeta = hbox('ac-hero-meta', {y_align: ALIGN.CENTER});
-    const hostPill = lbl('Workstation', 'ac-plan');
-    const kernelLabel = lbl('Kernel —', 'ac-hero-sub');
-    add(heroMeta, hostPill, kernelLabel);
-    add(heroText, osLabel, heroMeta);
-    const heroAction = new St.Button({
-        style_class: 'ac-button ac-button-accent',
+    const updateAllBtn = new St.Button({
         label: 'Update All',
+        style_class: 'ac-button ac-button-accent',
         can_focus: true,
         y_align: ALIGN.CENTER,
     });
-    heroAction.connect('clicked', () => {
-        launchUpdaterTerminal(['--cleanup', 'safe'], 'AI Control — Full System & Workspace Update');
+    updateAllBtn.connect('clicked', () =>
+        launchUpdaterTerminal(['--cleanup', 'none'], 'AI Control — Update All'));
+
+    add(heroTop, statusDot, heroText, updateAllBtn);
+    heroCard.add_child(heroTop);
+    page.add_child(heroCard);
+
+    // 2. Conditional Notice Banner (reboot / error / sudo note — hidden when clean)
+    const noticeCard = hbox('ac-notice ac-level-warn', {x_expand: true, visible: false});
+    const noticeIcon = new St.Icon({
+        icon_name: 'dialog-warning-symbolic',
+        style_class: 'ac-notice-icon',
+        y_align: ALIGN.START,
     });
-    add(hero, avatar, heroText, heroAction);
+    const noticeBody = vbox('ac-notice-body', {x_expand: true});
+    const noticeTitle = lbl('', 'ac-notice-title', {x_expand: true});
+    const noticeText = wrapped('', 'ac-notice-text', {x_expand: true});
+    add(noticeBody, noticeTitle, noticeText);
+    add(noticeCard, noticeIcon, noticeBody);
+    page.add_child(noticeCard);
 
-    // 3. Reboot notice (hidden unless reboot_required)
-    const rebootNotice = hbox('ac-notice ac-level-warn', {x_expand: true, y_align: ALIGN.CENTER, visible: false});
-    const rebootIcon = new St.Icon({icon_name: 'system-reboot-symbolic', style_class: 'ac-notice-icon', y_align: ALIGN.CENTER});
-    const rebootBody = vbox('ac-notice-body', {x_expand: true});
-    const rebootDetail = wrapped('A new kernel or NVIDIA driver was installed. Reboot to activate it.', 'ac-notice-text');
-    add(rebootBody, lbl('Reboot Recommended', 'ac-notice-title'), rebootDetail);
-    add(rebootNotice, rebootIcon, rebootBody);
-
-    // 4. Error notice (hidden unless updater failed with no snapshot)
-    const errNotice = hbox('ac-notice ac-level-bad', {x_expand: true, y_align: ALIGN.CENTER, visible: false});
-    const errIcon = new St.Icon({icon_name: 'dialog-warning-symbolic', style_class: 'ac-notice-icon', y_align: ALIGN.CENTER});
-    const errBody = vbox('ac-notice-body', {x_expand: true});
-    const errTitle = lbl('Updater Check Failed', 'ac-notice-title');
-    const errMsg = wrapped('', 'ac-notice-text');
-    add(errBody, errTitle, errMsg);
-    add(errNotice, errIcon, errBody);
-
-    // 5. Compact 2-pill sub-selector (System & Apps | Workspace & AI)
-    const subBar = hbox('ac-subtabs', {x_expand: true});
-    const btnSys = new St.Button({
-        style_class: 'ac-subtab',
-        label: 'System & Apps',
-        toggle_mode: true,
-        checked: true,
-        can_focus: true,
-        x_expand: true,
-    });
-    const btnWs = new St.Button({
-        style_class: 'ac-subtab',
-        label: 'Workspace & AI',
-        toggle_mode: true,
-        checked: false,
-        can_focus: true,
-        x_expand: true,
-    });
-    const setSubView = view => {
-        subView = view;
-        btnSys.checked = view === 'system';
-        btnWs.checked = view === 'workspace';
-        renderBody();
-        scheduleFit?.();
-    };
-    btnSys.connect('clicked', () => setSubView('system'));
-    btnWs.connect('clicked', () => setSubView('workspace'));
-    add(subBar, btnSys, btnWs);
-
-    // 6. Card list container
+    // 3. 4 Click-to-Expand Category Rows (in-place updates, zero clearBox churn!)
     const listCard = vbox('ac-card ac-list-card', {x_expand: true});
+    const catRows = new Map();
 
-    // 7. Quick action strip
-    const actionsRow = hbox('ac-actions-row', {x_expand: true});
-    const btnSyncRepos = new St.Button({
-        style_class: 'ac-button',
+    for (const cat of CATEGORIES) {
+        let expanded = false;
+        const wrap = vbox('ac-cat-wrap', {x_expand: true});
+
+        const rowBtn = new St.Button({
+            style_class: 'ac-cat-row-btn',
+            can_focus: true,
+            x_expand: true,
+        });
+        const row = hbox('ac-row ac-cat-row', {x_expand: true, y_align: ALIGN.CENTER});
+        const icon = new St.Icon({icon_name: cat.icon, style_class: 'ac-row-icon', y_align: ALIGN.CENTER});
+        const textBox = vbox('ac-row-text', {x_expand: true});
+        const titleLbl = lbl(cat.title, 'ac-row-name', {x_expand: true});
+        const detailLbl = lbl('Not checked yet', 'ac-row-detail', {x_expand: true});
+        add(textBox, titleLbl, detailLbl);
+
+        const chip = makeChip('Pending', 'idle');
+        const chev = lbl('▸', 'ac-cat-chev', {y_align: ALIGN.CENTER});
+        add(row, icon, textBox, chip, chev);
+        rowBtn.set_child(row);
+
+        const itemsBox = vbox('ac-cat-items', {x_expand: true, visible: false});
+        const itemLines = [];
+        for (let i = 0; i < 6; i++) {
+            const line = lbl('', 'ac-row-item', {x_expand: true, visible: false});
+            itemLines.push(line);
+            itemsBox.add_child(line);
+        }
+
+        rowBtn.connect('clicked', () => {
+            expanded = !expanded;
+            chev.text = expanded ? '▾' : '▸';
+            itemsBox.visible = expanded;
+            scheduleFit?.();
+        });
+
+        add(wrap, rowBtn, itemsBox);
+        listCard.add_child(wrap);
+        catRows.set(cat.id, {
+            cat, wrap, row, detailLbl, chip, chev, itemsBox, itemLines,
+            isExpanded: () => expanded,
+        });
+    }
+    page.add_child(listCard);
+
+    // 4. Collapsed "More Actions" Drawer
+    const moreDrawer = makeDrawer('More Actions', {
+        summary: 'Sync · User-only',
+        onToggle: () => scheduleFit?.(),
+    });
+    const moreRow = hbox('ac-actions-row', {x_expand: true});
+    const syncBtn = new St.Button({
         label: 'Sync Repos & Skills',
+        style_class: 'ac-button',
         can_focus: true,
         x_expand: true,
     });
-    btnSyncRepos.connect('clicked', () => {
-        launchUpdaterTerminal(['--only', 'git-repos,ai-skills', '--cleanup', 'none'], 'AI Control — Sync Workspace GitHub Repos & Skills');
-    });
-    const btnTools = new St.Button({
-        style_class: 'ac-button',
+    syncBtn.connect('clicked', () =>
+        launchUpdaterTerminal(['--only', 'git-repos,ai-skills', '--cleanup', 'none'], 'AI Control — Sync Repos & Skills'));
+
+    const userBtn = new St.Button({
         label: 'Update User Tools',
+        style_class: 'ac-button',
         can_focus: true,
         x_expand: true,
     });
-    btnTools.connect('clicked', () => {
-        launchUpdaterTerminal(['--no-sudo', '--cleanup', 'none'], 'AI Control — Update User Tools & Workspace');
-    });
-    const btnRecheck = new St.Button({
-        style_class: 'ac-button',
-        label: 'Scan',
-        can_focus: true,
-    });
-    btnRecheck.connect('clicked', () => triggerRefresh?.(true));
-    add(actionsRow, btnSyncRepos, btnTools, btnRecheck);
+    userBtn.connect('clicked', () =>
+        launchUpdaterTerminal(['--no-sudo', '--cleanup', 'none'], 'AI Control — Update User Tools'));
 
-    add(actor, banner, hero, rebootNotice, errNotice, subBar, listCard, actionsRow);
+    add(moreRow, syncBtn, userBtn);
+    moreDrawer.body.add_child(moreRow);
+    page.add_child(moreDrawer.box);
 
-    function buildRow(iconName, title, summary) {
-        const row = hbox(`ac-row ac-level-${summary.level}`, {x_expand: true, y_align: ALIGN.START});
-        const icon = new St.Icon({icon_name: iconName, style_class: 'ac-row-icon', y_align: ALIGN.START});
-        const body = vbox('ac-row-text', {x_expand: true});
-        const top = hbox('ac-row-top', {x_expand: true, y_align: ALIGN.CENTER});
-        add(top, lbl(title, 'ac-row-name', {x_expand: true, y_align: ALIGN.CENTER}), makeChip(summary.chip, summary.level));
-        add(body, top, lbl(summary.detail, 'ac-row-detail'));
-        for (const extra of summary.items)
-            add(body, lbl(`• ${extra}`, 'ac-row-item'));
-        return add(row, icon, body);
-    }
-
-    function renderBody() {
-        clearBox(listCard);
-        const snap = lastSnap;
-        const results = getResults(snap);
-        const byId = new Map(results.map(t => [t.id, t]));
-        const pendingSet = new Set(Array.isArray(snap?.pending) ? snap.pending : []);
-
-        if (subView === 'system') {
-            for (const grp of SYSTEM_GROUPS) {
-                const summary = summarizeGroup(byId, grp.ids, pendingSet);
-                listCard.add_child(buildRow(grp.icon, grp.title, summary));
-            }
-        } else {
-            const gitSummary = summarizeGitRepos(byId.get('git-repos'), pendingSet, snap?.action_notices);
-            listCard.add_child(buildRow('folder-remote-symbolic', 'Workspace GitHub Repos', gitSummary));
-
-            const skillsSummary = summarizeSkills(byId.get('ai-skills'), pendingSet);
-            listCard.add_child(buildRow('emblem-synchronizing-symbolic', 'Agent Skills (3 Roots)', skillsSummary));
-
-            const aiSummary = summarizeGroup(byId, AI_STACK_IDS, pendingSet);
-            listCard.add_child(buildRow('starred-symbolic', 'AI CLIs & Assistants', aiSummary));
+    // -------------------------------------------------------------------------
+    // Update Logic (pure in-place text/class mutations — zero actor destruction)
+    // -------------------------------------------------------------------------
+    function summarizeCategory(cat, tasks, pendingCount) {
+        if (tasks.length === 0) {
+            return {
+                level: 'idle',
+                chipText: pendingCount > 0 ? 'Checking' : 'Idle',
+                detail: pendingCount > 0 ? 'Checking…' : 'Waiting for first check',
+                lines: [],
+            };
         }
-    }
+        const failed = tasks.filter(t => t.status === 'FAILED');
+        const avail = tasks.filter(t => t.status === 'AVAILABLE' || t.status === 'PARTIAL');
+        const deferred = tasks.filter(t => t.status === 'DEFERRED');
+        const level = failed.length > 0 ? 'bad'
+            : (avail.length > 0 || deferred.length > 0) ? 'warn' : 'ok';
 
-    function updateSnapshot(snap, loading, err) {
-        lastSnap = snap;
-        lastLoading = loading;
-        lastError = err;
+        let chipText = 'Current';
+        if (failed.length > 0)
+            chipText = `${failed.length} failed`;
+        else if (avail.length > 0)
+            chipText = avail.length === 1 ? '1 update' : `${avail.length} updates`;
+        else if (deferred.length > 0)
+            chipText = 'Reboot';
 
-        errNotice.visible = Boolean(err && !snap);
-        if (err && !snap)
-            errMsg.text = clip(err, 160);
-
-        rebootNotice.visible = Boolean(snap?.reboot_required);
-        if (snap?.reboot_required && Array.isArray(snap?.reboot_reasons) && snap.reboot_reasons.length > 0)
-            rebootDetail.text = clip(snap.reboot_reasons.join('; '), 150);
-
-        osLabel.text = formatOsName(snap?.os_name || 'Fedora Linux · Workstation');
-        hostPill.text = snap?.host ? clip(snap.host, 18) : 'Workstation';
-        const kern = (snap?.kernel_running || snap?.kernel || '').replace(/\.x86_64$/, '');
-        kernelLabel.text = kern ? `Kernel ${clip(kern, 24)}` : 'Scanning kernel…';
-
-        const tasks = nonCleanupResults(snap);
-        const pending = Array.isArray(snap?.pending) ? snap.pending : [];
-        const byId = new Map(getResults(snap).map(t => [t.id, t]));
-        const pendingSet = new Set(pending);
-
-        let avail = 0;
-        let failed = 0;
-        let checked = 0;
-        for (const t of tasks) {
-            if (t.status === 'SKIPPED')
-                continue;
-            checked++;
-            if (t.status === 'AVAILABLE')
-                avail++;
-            else if (t.status === 'FAILED')
-                failed++;
+        // Build concise plain-English summary line
+        let detail = `${tasks.length} checked · all current`;
+        if (cat.id === 'repos') {
+            const t = tasks[0];
+            if (failed.length > 0)
+                detail = clip(t.error || 'Repository check failed', 68);
+            else if (t.after && t.after !== '-')
+                detail = clip(`${t.before !== '-' ? `${t.before} · ` : ''}${t.after}`, 68);
+            else if (t.notes?.[0])
+                detail = clip(t.notes[0], 68);
+        } else if (failed.length > 0) {
+            detail = clip(`${failed[0].name}: ${failed[0].error || 'failed'}`, 68);
+        } else if (avail.length > 0) {
+            const names = avail.slice(0, 2).map(t => t.name).join(', ');
+            detail = avail.length > 2 ? `${names} +${avail.length - 2} more` : names;
+        } else if (cat.id === 'ai') {
+            const sk = tasks.find(t => t.id === 'ai-skills');
+            const skNote = sk?.before && sk.before !== '-' ? ` · ${sk.before}` : '';
+            detail = `${tasks.length} tools checked${skNote}`;
         }
 
-        const estReclaim = totalEstimatedReclaim(snap);
-        let bLevel = 'idle';
-        let bText = 'Ready to scan updates';
-
-        if (failed > 0) {
-            bLevel = 'bad';
-            bText = `${failed} check${failed === 1 ? '' : 's'} failed${avail > 0 ? ` · ${avail} update${avail === 1 ? '' : 's'}` : ''}`;
-        } else if (avail > 0) {
-            bLevel = 'warn';
-            const reclaimTag = estReclaim >= 50 * 1024 * 1024 ? ` · ${fmtBytes(estReclaim)} cleanable` : '';
-            bText = `${avail} update${avail === 1 ? '' : 's'} available${reclaimTag}`;
-        } else if (loading && pending.length > 0) {
-            bLevel = 'idle';
-            bText = `Scanning… ${checked} checked, ${pending.length} left`;
-        } else if (snap) {
-            bLevel = snap.reboot_required ? 'warn' : 'ok';
-            bText = snap.reboot_required
-                ? 'Reboot recommended · kernel/driver updated'
-                : `All ${checked} targets up to date`;
-        }
-
-        banner.style_class = `ac-banner ac-level-${bLevel}`;
-        bannerText.text = bText;
-
-        clearBox(bannerPips);
-        const pipLevels = [
-            summarizeGroup(byId, SYSTEM_GROUPS[0].ids, pendingSet).level,
-            summarizeGroup(byId, SYSTEM_GROUPS[1].ids, pendingSet).level,
-            summarizeGroup(byId, SYSTEM_GROUPS[2].ids, pendingSet).level,
-            summarizeGitRepos(byId.get('git-repos'), pendingSet, snap?.action_notices).level,
-            summarizeSkills(byId.get('ai-skills'), pendingSet).level,
-            summarizeGroup(byId, AI_STACK_IDS, pendingSet).level,
+        // Build up to 6 expanded detail lines (prioritize failed, then available, then notes)
+        const lines = [];
+        const ordered = [
+            ...failed,
+            ...avail,
+            ...deferred,
+            ...tasks.filter(t => !failed.includes(t) && !avail.includes(t) && !deferred.includes(t)),
         ];
-        for (const lv of pipLevels)
-            bannerPips.add_child(new St.Widget({style_class: `ac-pip ac-level-${lv}`, y_align: ALIGN.CENTER}));
+        if (cat.id === 'repos' && tasks[0]?.notes?.length > 0) {
+            for (const note of tasks[0].notes.slice(0, 6))
+                lines.push(`• ${clip(note, 72)}`);
+        } else {
+            for (const t of ordered.slice(0, 6)) {
+                const ver = t.before && t.before !== '-' && t.after && t.after !== '-' && t.before !== t.after
+                    ? `${t.before} → ${t.after}`
+                    : (t.after && t.after !== '-' ? t.after : statusShort(t.status));
+                const err = t.error ? ` — ${clip(t.error, 38)}` : '';
+                lines.push(`• ${t.name}: ${ver}${err}`);
+            }
+        }
 
-        renderBody();
+        return {level, chipText, detail, lines};
+    }
+
+    function updateSnapshot(snap, loading, errorMsg) {
+        const allTasks = snap?.results || snap?.tasks || [];
+        const nonClean = allTasks.filter(t => !isCleanupLayer(t.layer));
+        const pending = snap?.pending || [];
+        const done = allTasks.length;
+        const total = done + pending.length;
+
+        const failed = nonClean.filter(t => t.status === 'FAILED');
+        const avail = nonClean.filter(t => t.status === 'AVAILABLE' || t.status === 'PARTIAL');
+
+        let heroLv = 'idle';
+        let title = 'Ready to check updates';
+        if (errorMsg && !snap) {
+            heroLv = 'bad';
+            title = 'Update check failed';
+        } else if (loading) {
+            heroLv = 'cyan';
+            title = total > 0 ? `Checking updates (${done}/${total})…` : 'Checking updates…';
+        } else if (failed.length > 0) {
+            heroLv = 'bad';
+            title = `${failed.length} check${failed.length === 1 ? '' : 's'} failed`;
+        } else if (avail.length > 0) {
+            heroLv = 'warn';
+            title = `${avail.length} update${avail.length === 1 ? '' : 's'} ready`;
+        } else if (snap?.reboot_required) {
+            heroLv = 'warn';
+            title = 'Reboot recommended';
+        } else if (nonClean.length > 0) {
+            heroLv = 'ok';
+            title = 'All up to date';
+        }
+
+        heroCard.style_class = `ac-card ac-upd-hero ac-level-${heroLv}`;
+        statusDot.style_class = 'ac-banner-dot';
+        heroTitle.text = title;
+
+        const osStr = shortOs(snap?.os_name);
+        const kernStr = shortKernel(snap?.kernel_running);
+        heroSub.text = kernStr ? `${osStr} · Kernel ${kernStr}` : osStr;
+
+        // Emphasize Update All button when updates are ready
+        updateAllBtn.style_class = avail.length > 0
+            ? 'ac-button ac-button-accent'
+            : 'ac-button';
+
+        // Notice banner (errors or reboot)
+        if (errorMsg) {
+            noticeCard.visible = true;
+            noticeCard.style_class = 'ac-notice ac-level-bad';
+            noticeIcon.icon_name = 'dialog-error-symbolic';
+            noticeTitle.text = 'Check Error';
+            noticeText.text = clip(errorMsg, 140);
+        } else if (snap?.reboot_required) {
+            noticeCard.visible = true;
+            noticeCard.style_class = 'ac-notice ac-level-warn';
+            noticeIcon.icon_name = 'system-reboot-symbolic';
+            noticeTitle.text = 'Reboot Recommended';
+            noticeText.text = clip((snap.reboot_reasons || []).join(' · ') || 'A new kernel or system library is waiting.', 140);
+        } else {
+            noticeCard.visible = false;
+        }
+
+        // Update all 4 category rows IN-PLACE
+        for (const entry of catRows.values()) {
+            const matched = nonClean.filter(entry.cat.match);
+            const info = summarizeCategory(entry.cat, matched, pending.length);
+            entry.row.style_class = `ac-row ac-cat-row ac-level-${info.level}`;
+            entry.detailLbl.text = info.detail;
+            setChip(entry.chip, info.chipText, info.level);
+            for (let i = 0; i < entry.itemLines.length; i++) {
+                const ln = entry.itemLines[i];
+                if (i < info.lines.length) {
+                    ln.text = info.lines[i];
+                    ln.visible = true;
+                } else {
+                    ln.visible = false;
+                }
+            }
+        }
     }
 
     function getBadgeLevel(snap) {
         if (!snap)
             return 'idle';
-        const tasks = nonCleanupResults(snap);
+        const results = (snap.results || snap.tasks || []).filter(t => !isCleanupLayer(t.layer));
         let lv = 'ok';
-        for (const t of tasks)
-            lv = maxLevel(lv, statusLevel(t.status));
+        for (const r of results)
+            lv = maxLevel(lv, statusLevel(r.status));
         if (snap.reboot_required)
             lv = maxLevel(lv, 'warn');
         return lv;
     }
 
     return {
-        actor,
+        actor: page,
         updateSnapshot,
         getBadgeLevel,
-        setSubView,
         destroy() {},
     };
 }

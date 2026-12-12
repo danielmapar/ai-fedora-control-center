@@ -4,13 +4,13 @@ use ai_control_hardware::engine::ControlEngine;
 use ai_control_hardware::hardware::{Hardware, SysfsRoots};
 use ai_control_hardware::lights::LightsController;
 use ai_control_hardware::protocol::{
-    DEFAULT_SOCKET_PATH, FanMode, LightCommand, LightMode, LightZone, OptimizeAction, Request,
-    SimpleReply, Snapshot, VERSION,
+    DEFAULT_SOCKET_PATH, FanMode, LightCommand, LightMode, LightZone, MAX_TEMP_CAP_C,
+    MIN_TEMP_CAP_C, OptimizeAction, Request, SimpleReply, Snapshot, VERSION,
 };
-use ai_control_hardware::sys_opt::read_sys_metrics;
+use ai_control_hardware::sys_opt::SysMetricsCache;
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -52,10 +52,13 @@ enum Command {
     },
     /// Check whether `ai-controld` responds.
     Ping,
-    /// Measure real hot-path telemetry & IPC latency (microseconds P50/P95/P99 + RSS KiB).
+    /// Measure real hot-path telemetry & IPC latency (microseconds P50/P95/P99 + daemon RSS).
     Bench {
         #[arg(long, default_value_t = 200)]
         iterations: usize,
+        /// Show per-sensor-family latency breakdown (coretemp/RAPL, fans, NVML, slow SMM/DDV).
+        #[arg(long)]
+        breakdown: bool,
     },
     /// Control ONE individual fan channel independently.
     Fan {
@@ -77,13 +80,13 @@ enum Command {
     },
     /// Set platform thermal profile (or "auto").
     Profile { name: String },
-    /// Enforce a hard maximum temperature ceiling in °C (35..95, or "off") via P-State + RAPL + Turbo + Max Fans.
+    /// Enforce a boot-safe maximum temperature ceiling in °C (60..95, or "off") with non-starving power floors.
     TempCap { value: String },
     /// Set a power/thermal knob (`cpu_pl1_w`, `cpu_pl2_w`, `gpu_limit_w`, `cpu_governor`, `cpu_epp`, `turbo_enabled`, `hwp_dynamic_boost`, `tcc_offset_c`, `max_temp_c`).
     Power { field: String, value: String },
     /// One-click UNCAP MAX WATTS (195W CPU MSR+MMIO, 175W GPU, Perf, 100°C TCC).
     Uncap,
-    /// Release all power overrides back to stock/balanced defaults.
+    /// Release all power overrides back to stock/balanced defaults (preserving Max Temp Guard).
     Stock,
     /// Passwordless kernel & storage speed optimizations (`apply|reset|trim|drop-caches|boost`).
     Optimize { action: String },
@@ -117,7 +120,20 @@ enum LightSub {
     On,
 }
 
+fn write_stdout_line(s: &str) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if let Err(e) = writeln!(out, "{s}") {
+        if e.kind() == ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+    }
+}
+
 fn cache_snapshot(snap: &Snapshot) {
+    if !snap.ok {
+        return;
+    }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
@@ -142,7 +158,7 @@ fn send_request(socket: &Path, req: &Request) -> Result<Snapshot, String> {
     let timeout = match req {
         Request::Optimize {
             action: OptimizeAction::Trim | OptimizeAction::Boost,
-        } => Duration::from_secs(60),
+        } => Duration::from_secs(15),
         _ => Duration::from_secs(6),
     };
     let _ = stream.set_read_timeout(Some(timeout));
@@ -166,20 +182,31 @@ fn send_request(socket: &Path, req: &Request) -> Result<Snapshot, String> {
     serde_json::from_str::<Snapshot>(&line).map_err(|e| format!("invalid daemon response: {e}"))
 }
 
-fn self_rss_kib() -> u64 {
-    let Ok(s) = fs::read_to_string("/proc/self/status") else {
-        return 0;
-    };
+fn read_vmrss_kib(status_path: &Path) -> Option<u64> {
+    let s = fs::read_to_string(status_path).ok()?;
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
         }
     }
-    0
+    None
+}
+
+fn find_daemon_rss_kib() -> Option<(u32, u64)> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        let comm_path = entry.path().join("comm");
+        if let Ok(comm) = fs::read_to_string(comm_path)
+            && comm.trim() == "ai-controld"
+            && let Some(rss) = read_vmrss_kib(&entry.path().join("status"))
+        {
+            return Some((pid, rss));
+        }
+    }
+    None
 }
 
 fn pct_idx(sorted: &[u128], p: f64) -> u128 {
@@ -190,30 +217,33 @@ fn pct_idx(sorted: &[u128], p: f64) -> u128 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn run_bench(socket: &Path, iterations: usize, json: bool, pretty: bool) {
+fn run_bench(socket: &Path, iterations: usize, breakdown: bool, json: bool, pretty: bool) {
     let iters = iterations.clamp(10, 5000);
     let mut hw = Hardware::new(SysfsRoots::default(), true);
-    let proc_roots = hw.proc_roots().clone();
+    let mut sys_cache = SysMetricsCache::new(hw.proc_roots().clone());
 
-    // Warmup
+    // Warmup tiered caches
     for _ in 0..5 {
+        hw.begin_tick();
         let g = hw.read_gpu();
         let _ = hw.read_fans();
         let _ = hw.read_temps(g.as_ref());
         let _ = hw.power_telemetry(g.as_ref(), false);
-        let _ = read_sys_metrics(&proc_roots, None, None);
+        let _ = sys_cache.read(None, None);
     }
 
+    // 1. Daemon hot-path tick (tiered fast sensors + cached slow + pread sys_metrics)
     let mut snap_us = Vec::with_capacity(iters);
     let mut sys_us = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t0 = Instant::now();
+        hw.begin_tick();
         let g = hw.read_gpu();
         let _ = hw.read_fans();
         let _ = hw.read_temps(g.as_ref());
         let _ = hw.power_telemetry(g.as_ref(), false);
         let t1 = Instant::now();
-        let _ = read_sys_metrics(&proc_roots, None, None);
+        let _ = sys_cache.read(None, None);
         let t2 = Instant::now();
         snap_us.push(t2.duration_since(t0).as_micros());
         sys_us.push(t2.duration_since(t1).as_micros());
@@ -221,88 +251,211 @@ fn run_bench(socket: &Path, iterations: usize, json: bool, pretty: bool) {
     snap_us.sort_unstable();
     sys_us.sort_unstable();
 
-    // Optional live Unix socket RTT if daemon is running
-    let mut ipc_us: Vec<u128> = Vec::new();
-    if let Ok(mut stream) = UnixStream::connect(socket) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::with_capacity(4096);
-        for _ in 0..iters.min(200) {
-            line.clear();
+    // 2. Optional per-sensor-family breakdown
+    let mut fast_core_us = Vec::new();
+    let mut fans_us = Vec::new();
+    let mut nvml_us = Vec::new();
+    let mut slow_temps_us = Vec::new();
+    if breakdown {
+        let sub_iters = iters.min(100);
+        for _ in 0..sub_iters {
             let t0 = Instant::now();
-            if stream.write_all(b"{\"cmd\":\"get_state\"}\n").is_err()
-                || stream.flush().is_err()
-                || reader.read_line(&mut line).is_err()
-            {
-                break;
-            }
-            ipc_us.push(t0.elapsed().as_micros());
+            let _ = hw.cpu_temp_and_crit_live();
+            let _ = hw.sample_cpu_watts();
+            fast_core_us.push(t0.elapsed().as_micros());
+
+            let t1 = Instant::now();
+            let _ = hw.read_fans_live();
+            fans_us.push(t1.elapsed().as_micros());
+
+            let t2 = Instant::now();
+            let _ = hw.read_gpu_live();
+            nvml_us.push(t2.elapsed().as_micros());
         }
-        ipc_us.sort_unstable();
+        for _ in 0..iters.min(20) {
+            let t3 = Instant::now();
+            let _ = hw.read_slow_temps_live();
+            slow_temps_us.push(t3.elapsed().as_micros());
+        }
+        fast_core_us.sort_unstable();
+        fans_us.sort_unstable();
+        nvml_us.sort_unstable();
+        slow_temps_us.sort_unstable();
     }
 
-    let rss_kib = self_rss_kib();
-    let result = serde_json::json!({
-        "iterations": iters,
-        "rss_kib": rss_kib,
-        "full_snapshot_us": {
-            "p50": pct_idx(&snap_us, 0.50),
-            "p95": pct_idx(&snap_us, 0.95),
-            "p99": pct_idx(&snap_us, 0.99),
-        },
-        "sys_metrics_us": {
-            "p50": pct_idx(&sys_us, 0.50),
-            "p95": pct_idx(&sys_us, 0.95),
-            "p99": pct_idx(&sys_us, 0.99),
-        },
-        "daemon_ipc_rtt_us": if ipc_us.is_empty() {
+    // 3. Live Unix socket IPC RTT (verifying non-empty valid JSON replies!)
+    let mut ipc_get_us: Vec<u128> = Vec::new();
+    let mut ipc_ping_us: Vec<u128> = Vec::new();
+    let mut ipc_errors: usize = 0;
+    if let Ok(mut stream) = UnixStream::connect(socket) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        if let Ok(clone) = stream.try_clone() {
+            let mut reader = BufReader::new(clone);
+            let mut line = String::with_capacity(8192);
+            let ipc_iters = iters.min(500);
+
+            for _ in 0..ipc_iters {
+                line.clear();
+                let t0 = Instant::now();
+                if stream.write_all(b"{\"cmd\":\"get_state\"}\n").is_err()
+                    || stream.flush().is_err()
+                {
+                    ipc_errors += 1;
+                    break;
+                }
+                match reader.read_line(&mut line) {
+                    Ok(n) if n > 2 && line.trim_start().starts_with('{') => {
+                        ipc_get_us.push(t0.elapsed().as_micros());
+                    }
+                    _ => {
+                        ipc_errors += 1;
+                        break;
+                    }
+                }
+            }
+
+            for _ in 0..ipc_iters {
+                line.clear();
+                let t0 = Instant::now();
+                if stream.write_all(b"{\"cmd\":\"ping\"}\n").is_err() || stream.flush().is_err() {
+                    ipc_errors += 1;
+                    break;
+                }
+                match reader.read_line(&mut line) {
+                    Ok(n) if n > 2 && line.contains("\"pong\":true") => {
+                        ipc_ping_us.push(t0.elapsed().as_micros());
+                    }
+                    _ => {
+                        ipc_errors += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        ipc_get_us.sort_unstable();
+        ipc_ping_us.sort_unstable();
+    }
+
+    let self_rss_kib = read_vmrss_kib(Path::new("/proc/self/status")).unwrap_or(0);
+    let daemon_info = find_daemon_rss_kib();
+
+    let stats_json = |v: &[u128]| -> serde_json::Value {
+        if v.is_empty() {
             serde_json::Value::Null
         } else {
             serde_json::json!({
-                "p50": pct_idx(&ipc_us, 0.50),
-                "p95": pct_idx(&ipc_us, 0.95),
-                "p99": pct_idx(&ipc_us, 0.99),
+                "samples": v.len(),
+                "p50": pct_idx(v, 0.50),
+                "p95": pct_idx(v, 0.95),
+                "p99": pct_idx(v, 0.99),
             })
-        },
+        }
+    };
+
+    let mut result = serde_json::json!({
+        "iterations": iters,
+        "cli_rss_kib": self_rss_kib,
+        "daemon_pid": daemon_info.map(|(p, _)| p),
+        "daemon_rss_kib": daemon_info.map(|(_, r)| r),
+        "full_snapshot_us": stats_json(&snap_us),
+        "sys_metrics_us": stats_json(&sys_us),
+        "daemon_ipc_rtt_us": stats_json(&ipc_get_us),
+        "daemon_ping_rtt_us": stats_json(&ipc_ping_us),
+        "ipc_errors": ipc_errors,
     });
+    if breakdown {
+        result["breakdown_us"] = serde_json::json!({
+            "coretemp_rapl": stats_json(&fast_core_us),
+            "alienware_fans": stats_json(&fans_us),
+            "nvml_gpu": stats_json(&nvml_us),
+            "slow_board_sensors": stats_json(&slow_temps_us),
+        });
+    }
 
     if pretty {
-        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        write_stdout_line(&serde_json::to_string_pretty(&result).unwrap());
     } else if json {
-        println!("{}", serde_json::to_string(&result).unwrap());
+        write_stdout_line(&serde_json::to_string(&result).unwrap());
     } else {
         println!("AI Control Hardware Microbenchmark ({iters} iterations)");
         println!(
-            "  Full hw+NVML+proc snapshot : P50 {:>5} µs   P95 {:>5} µs   P99 {:>5} µs",
+            "  Tiered hw+NVML+proc tick   : P50 {:>6} µs   P95 {:>6} µs   P99 {:>6} µs",
             pct_idx(&snap_us, 0.50),
             pct_idx(&snap_us, 0.95),
             pct_idx(&snap_us, 0.99)
         );
         println!(
-            "  Kernel sys_metrics (/proc) : P50 {:>5} µs   P95 {:>5} µs   P99 {:>5} µs",
+            "  Kernel sys_metrics (pread) : P50 {:>6} µs   P95 {:>6} µs   P99 {:>6} µs",
             pct_idx(&sys_us, 0.50),
             pct_idx(&sys_us, 0.95),
             pct_idx(&sys_us, 0.99)
         );
-        if !ipc_us.is_empty() {
+        if breakdown {
             println!(
-                "  Daemon Unix-socket RTT     : P50 {:>5} µs   P95 {:>5} µs   P99 {:>5} µs",
-                pct_idx(&ipc_us, 0.50),
-                pct_idx(&ipc_us, 0.95),
-                pct_idx(&ipc_us, 0.99)
+                "    ├─ coretemp + RAPL       : P50 {:>6} µs   P95 {:>6} µs",
+                pct_idx(&fast_core_us, 0.50),
+                pct_idx(&fast_core_us, 0.95)
+            );
+            println!(
+                "    ├─ alienware_wmi fans    : P50 {:>6} µs   P95 {:>6} µs",
+                pct_idx(&fans_us, 0.50),
+                pct_idx(&fans_us, 0.95)
+            );
+            println!(
+                "    ├─ NVML GPU live         : P50 {:>6} µs   P95 {:>6} µs",
+                pct_idx(&nvml_us, 0.50),
+                pct_idx(&nvml_us, 0.95)
+            );
+            println!(
+                "    └─ slow SMM/DDV/NVMe(5s) : P50 {:>6} µs   P95 {:>6} µs",
+                pct_idx(&slow_temps_us, 0.50),
+                pct_idx(&slow_temps_us, 0.95)
             );
         }
-        println!("  Process VmRSS              : {} KiB ({:.2} MiB)", rss_kib, rss_kib as f64 / 1024.0);
+        if !ipc_get_us.is_empty() {
+            println!(
+                "  Daemon IPC get_state RTT   : P50 {:>6} µs   P95 {:>6} µs   P99 {:>6} µs  ({} ok)",
+                pct_idx(&ipc_get_us, 0.50),
+                pct_idx(&ipc_get_us, 0.95),
+                pct_idx(&ipc_get_us, 0.99),
+                ipc_get_us.len()
+            );
+        }
+        if !ipc_ping_us.is_empty() {
+            println!(
+                "  Daemon IPC ping RTT        : P50 {:>6} µs   P95 {:>6} µs   P99 {:>6} µs",
+                pct_idx(&ipc_ping_us, 0.50),
+                pct_idx(&ipc_ping_us, 0.95),
+                pct_idx(&ipc_ping_us, 0.99)
+            );
+        }
+        if ipc_errors > 0 {
+            println!("  IPC Errors                 : {ipc_errors}");
+        }
+        if let Some((pid, rss)) = daemon_info {
+            println!(
+                "  Daemon ai-controld VmRSS   : {} KiB ({:.2} MiB, pid {})",
+                rss,
+                rss as f64 / 1024.0,
+                pid
+            );
+        }
+        println!(
+            "  CLI Process VmRSS          : {} KiB ({:.2} MiB)",
+            self_rss_kib,
+            self_rss_kib as f64 / 1024.0
+        );
     }
 }
 
 fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
     if pretty {
-        println!("{}", serde_json::to_string_pretty(snap).unwrap_or_else(|_| "{}".into()));
+        write_stdout_line(&serde_json::to_string_pretty(snap).unwrap_or_else(|_| "{}".into()));
         return;
     }
     if json {
-        println!("{}", serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()));
+        write_stdout_line(&serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()));
         return;
     }
 
@@ -315,12 +468,18 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
     } else {
         "READ-ONLY (daemon stopped)"
     };
-    println!("AI Control Center HW v{}  [{}]  {}", snap.version, state, snap.model);
+    println!(
+        "AI Control Center HW v{}  [{}]  {}",
+        snap.version, state, snap.model
+    );
     if let Some(ref note) = snap.last_action_note {
         println!("  ✓ {note}");
     }
     if let Some(ref e) = snap.error {
         println!("  ! {e}");
+    }
+    if let Some(ref pe) = snap.persist_error {
+        println!("  ! Persist error: {pe}");
     }
     for c in &snap.conflicts {
         println!("  ! Conflict: {c}");
@@ -356,8 +515,12 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
         p.cpu_watts_live
             .map(|w| format!("{w:.1}W"))
             .unwrap_or_else(|| "–".into()),
-        p.cpu_pl1_w.map(|w| w.to_string()).unwrap_or_else(|| "–".into()),
-        p.cpu_pl2_w.map(|w| w.to_string()).unwrap_or_else(|| "–".into()),
+        p.cpu_pl1_w
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "–".into()),
+        p.cpu_pl2_w
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "–".into()),
         p.cpu_mmio_pl1_w
             .map(|w| w.to_string())
             .unwrap_or_else(|| "–".into()),
@@ -367,7 +530,7 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
         p.cpu_pl_max_w
     );
     println!(
-        "  CPU Tuning       gov={}  epp={}  turbo={}  hwp={}  TCC={}°C  G-Mode={}",
+        "  CPU Tuning       gov={}  epp={}  turbo={}  hwp={}  TCC={}°C({})  G-Mode={}",
         p.cpu_governor.as_deref().unwrap_or("–"),
         p.cpu_epp.as_deref().unwrap_or("–"),
         p.turbo_enabled
@@ -379,6 +542,7 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
         p.tcc_ceiling_c
             .map(|c| c.to_string())
             .unwrap_or_else(|| "–".into()),
+        if p.tcc_writable { "rw" } else { "locked" },
         if p.gmode_active {
             "ACTIVE"
         } else if p.gmode_ready {
@@ -391,7 +555,11 @@ fn print_snapshot(snap: &Snapshot, json: bool, pretty: bool) {
         println!(
             "  Thermal Guard    <= {}°C  [{}]  {}",
             cap,
-            if p.thermal_guard_active { "CLAMPING" } else { "ARMED" },
+            if p.thermal_guard_active {
+                "CLAMPING"
+            } else {
+                "ARMED"
+            },
             p.thermal_guard_note.as_deref().unwrap_or("")
         );
     }
@@ -494,9 +662,6 @@ fn stream_loop(socket: &Path, interval_ms: u64, write_cache: bool) -> i32 {
         return stream_from_daemon(stream, interval_ms, write_cache);
     }
 
-    // Daemon not running yet: continuously stream local read-only telemetry reusing
-    // a single cached Hardware + LightsController instance, and automatically upgrade
-    // to live daemon IPC if `ai-controld` comes online while the popover is open.
     let roots = SysfsRoots::default();
     let mut hw = Hardware::new(roots.clone(), true);
     let lights_ctrl = LightsController::new(roots.hid_roots, true);
@@ -505,12 +670,14 @@ fn stream_loop(socket: &Path, interval_ms: u64, write_cache: bool) -> i32 {
     let mut frame_count: u64 = 0;
 
     loop {
-        if frame_count > 0 && frame_count.is_multiple_of(3)
+        if frame_count > 0
+            && frame_count.is_multiple_of(3)
             && let Ok(stream) = UnixStream::connect(socket)
         {
             return stream_from_daemon(stream, interval_ms, write_cache);
         }
         let t0 = Instant::now();
+        hw.begin_tick();
         let snap = ControlEngine::local_readonly_snapshot_with(&mut hw, &lights_ctrl);
         let line = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
         {
@@ -531,7 +698,10 @@ fn stream_loop(socket: &Path, interval_ms: u64, write_cache: bool) -> i32 {
 
 fn main() {
     let mut cli = Cli::parse();
-    let cmd = cli.command.take().unwrap_or(Command::Status { local: false });
+    let cmd = cli
+        .command
+        .take()
+        .unwrap_or(Command::Status { local: false });
 
     match cmd {
         Command::Ping => match UnixStream::connect(&cli.socket) {
@@ -546,9 +716,9 @@ fn main() {
                     && rep.ok
                 {
                     if cli.json || cli.pretty {
-                        println!("{{\"ok\":true,\"pong\":true}}");
+                        write_stdout_line("{\"ok\":true,\"pong\":true}");
                     } else {
-                        println!("pong");
+                        write_stdout_line("pong");
                     }
                     return;
                 }
@@ -560,13 +730,17 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Command::Bench { iterations } => run_bench(&cli.socket, iterations, cli.json, cli.pretty),
+        Command::Bench {
+            iterations,
+            breakdown,
+        } => run_bench(&cli.socket, iterations, breakdown, cli.json, cli.pretty),
         Command::Status { local } => {
             let snap = if local {
                 ControlEngine::local_readonly_snapshot(SysfsRoots::default())
             } else {
-                send_request(&cli.socket, &Request::GetState)
-                    .unwrap_or_else(|_| ControlEngine::local_readonly_snapshot(SysfsRoots::default()))
+                send_request(&cli.socket, &Request::GetState).unwrap_or_else(|_| {
+                    ControlEngine::local_readonly_snapshot(SysfsRoots::default())
+                })
             };
             if cli.cache {
                 cache_snapshot(&snap);
@@ -654,19 +828,36 @@ fn main() {
             let cap = if matches!(low.as_str(), "off" | "none" | "auto" | "disable" | "0") {
                 None
             } else if let Ok(c) = low.trim_end_matches('c').trim_end_matches('°').parse::<u8>() {
-                Some(c.clamp(35, 95))
+                if !(MIN_TEMP_CAP_C..=MAX_TEMP_CAP_C).contains(&c) {
+                    eprintln!(
+                        "unsafe temp-cap '{value}' (allowed range is {MIN_TEMP_CAP_C}..={MAX_TEMP_CAP_C}°C or 'off')"
+                    );
+                    std::process::exit(2);
+                }
+                Some(c)
             } else {
-                eprintln!("invalid temp-cap '{value}' (expected 35..95 or 'off')");
+                eprintln!(
+                    "invalid temp-cap '{value}' (expected {MIN_TEMP_CAP_C}..={MAX_TEMP_CAP_C} or 'off')"
+                );
                 std::process::exit(2);
             };
             run_mutation(&cli, Request::SetTempCap { max_temp_c: cap });
         }
         Command::Power { field, value } => {
-            let jval = if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("null") {
+            let is_bool_field = matches!(field.as_str(), "turbo_enabled" | "hwp_dynamic_boost");
+            let jval = if value.eq_ignore_ascii_case("auto")
+                || value.eq_ignore_ascii_case("null")
+                || (field == "max_temp_c"
+                    && (value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none")))
+            {
                 serde_json::Value::Null
-            } else if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on") {
+            } else if is_bool_field
+                && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on"))
+            {
                 serde_json::Value::Bool(true)
-            } else if value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("off") {
+            } else if is_bool_field
+                && (value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("off"))
+            {
                 serde_json::Value::Bool(false)
             } else if let Ok(n) = value.parse::<u64>() {
                 serde_json::Value::Number(n.into())
@@ -744,7 +935,7 @@ fn run_mutation(cli: &Cli, req: Request) {
         }
         Err(e) => {
             if cli.json || cli.pretty {
-                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                write_stdout_line(&serde_json::json!({ "ok": false, "error": e }).to_string());
             } else {
                 eprintln!("error: {e}");
             }

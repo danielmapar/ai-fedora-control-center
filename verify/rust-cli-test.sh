@@ -17,7 +17,7 @@ has() { case "$1" in *"$2"*) pass=$((pass + 1)); echo "PASS $3" ;; *) fail=$((fa
 # --- Updater binary contracts ---
 out=$("$UPD" --version 2>&1); rc=$?
 check "$rc" 0 "updater --version exits 0"
-has "$out" "ai-control-updater 2.1.0" "updater --version prints 2.1.0"
+has "$out" "ai-control-updater 2.2.0" "updater --version prints 2.2.0"
 
 out=$("$UPD" --list 2>&1); rc=$?
 check "$rc" 0 "updater --list exits 0"
@@ -91,6 +91,13 @@ if [ -x "$HW" ]; then
     out=$("$HW" status --local --json 2>"$T/hw.err" || "$HW" --json status --local 2>>"$T/hw.err"); rc=$?
     check "$rc" 0 "hw local status exits 0"
     check "$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert isinstance(d, dict) and ("fans" in d or "sys_metrics" in d); print("ok")' "$out")" ok "hw local status emits valid JSON snapshot"
+
+    # Boot-safety contract: CLI rejects unsafe sub-60°C thermal caps with exit code 2
+    for bad_cap in 35 40 45 55; do
+        out=$("$HW" temp-cap "$bad_cap" 2>&1); rc=$?
+        check "$rc" 2 "hw temp-cap $bad_cap rejected with exit 2"
+        has "$out" "unsafe temp-cap" "hw temp-cap $bad_cap explains safety floor"
+    done
 fi
 
 echo "rust-cli: $pass passed, $fail failed"

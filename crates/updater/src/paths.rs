@@ -36,14 +36,21 @@ pub struct HostPaths {
     pub lab_rust_migration: PathBuf,
     pub downloads: PathBuf,
     pub trash: PathBuf,
+    pub var_tmp: PathBuf,
 }
 
 impl HostPaths {
     pub fn for_home(home: Option<PathBuf>) -> Self {
+        let is_custom_home = home.is_some();
         let raw_home = home
             .or_else(|| env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/root"));
         let h = fs::canonicalize(&raw_home).unwrap_or(raw_home);
+        let var_tmp = if is_custom_home {
+            h.join("var_tmp")
+        } else {
+            PathBuf::from("/var/tmp")
+        };
         let ws = h.join("Desktop").join("Workspace");
         let st = ws.join("sigtunnel");
         let local = h.join(".local");
@@ -84,6 +91,7 @@ impl HostPaths {
             lab_rust_migration: st.join("lab-rust-migration"),
             downloads: h.join("Downloads"),
             trash: local.join("share").join("Trash"),
+            var_tmp,
             home: h,
         }
     }
@@ -100,6 +108,7 @@ pub fn build_protected_paths(hp: &HostPaths) -> ProtectedRegistry {
         PathBuf::from("/"),
         PathBuf::from("/var"),
         PathBuf::from("/var/tmp"),
+        hp.var_tmp.clone(),
         hp.home.clone(),
         hp.home.join("Desktop"),
         hp.workspace.clone(),
@@ -301,6 +310,7 @@ pub fn build_canonical_env(hp: &HostPaths) -> HashMap<String, String> {
     }
     env_map.insert("PATH".to_string(), merged.join(":"));
     env_map.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env_map.insert("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
     env_map.insert("SSH_ASKPASS".to_string(), "/bin/false".to_string());
     env_map.insert("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string());
     env_map

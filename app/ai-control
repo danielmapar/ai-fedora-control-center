@@ -117,7 +117,18 @@ case "$cmd" in
         ;;
     update|run)
         shift
-        exec "$UPDATER_BIN" --cleanup safe "$@"
+        has_cleanup=0
+        for a in "$@"; do
+            if [[ "$a" == "--cleanup" || "$a" == --cleanup=* ]]; then
+                has_cleanup=1
+                break
+            fi
+        done
+        if [[ "$has_cleanup" -eq 1 ]]; then
+            exec "$UPDATER_BIN" "$@"
+        else
+            exec "$UPDATER_BIN" --cleanup safe "$@"
+        fi
         ;;
     sync)
         shift
@@ -139,7 +150,11 @@ case "$cmd" in
             exec "$UPDATER_BIN" --cleanup-only --cleanup deep "$@"
         fi
         ;;
-    status|stream|fan|power|profile|temp-cap|uncap|stock|light|lights|optimize|auto-all|max-all|boost-all|bench|ping)
+    lights)
+        shift
+        exec "$HW_BIN" light "$@"
+        ;;
+    status|stream|fan|power|profile|temp-cap|uncap|stock|light|optimize|auto-all|max-all|boost-all|bench|ping)
         exec "$HW_BIN" "$@"
         ;;
     *)

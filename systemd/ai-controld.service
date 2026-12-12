@@ -3,23 +3,35 @@ Description=AI Control Center — pure Rust hardware, AlienFX lighting & speed d
 Documentation=https://github.com/danielmapar/ai-fedora-control-center
 After=multi-user.target
 Conflicts=awccd.service ai-fan-controld.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+# Safe-mode escape hatches:
+#   1) Pass `ai_control.safe=1` on kernel cmdline
+#   2) Create `/etc/ai-control-safe`
+#   3) Pass `systemd.mask=ai-controld.service` on kernel cmdline (code-independent)
 ExecStart=/usr/local/bin/ai-controld --socket /run/ai-control/daemon.sock --config /var/lib/ai-control/config.json --group wheel
+ExecStopPost=-/usr/local/bin/ai-controld --restore-defaults
 Restart=on-failure
-RestartSec=2
+RestartSec=3
 TimeoutStopSec=5
 
 RuntimeDirectory=ai-control
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 StateDirectory=ai-control
 StateDirectoryMode=0750
 
-# Minimal hardening so sysfs/hwmon/powercap/hidraw/proc-sys/NVML/fstrim writes succeed cleanly
+# Hardening compatible with sysfs/hwmon/powercap/hidraw/proc-sys/NVML/fstrim writes
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

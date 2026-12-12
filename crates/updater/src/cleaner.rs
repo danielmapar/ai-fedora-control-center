@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -88,7 +88,18 @@ pub fn newest_mtime_age_days(path: &Path) -> f64 {
         return ((now_epoch_secs() - newest) / 86400.0).max(0.0);
     }
     let mut inspect = vec![path.to_path_buf()];
-    for sub in ["debug", "release", ".system_generated/logs", "scratch"] {
+    for sub in [
+        "debug",
+        "debug/.fingerprint",
+        "debug/deps",
+        "debug/build",
+        "release",
+        "release/.fingerprint",
+        "release/deps",
+        "release/build",
+        ".system_generated/logs",
+        "scratch",
+    ] {
         let cand = path.join(sub);
         if cand.is_dir() && !cand.is_symlink() {
             inspect.push(cand);
@@ -107,6 +118,68 @@ pub fn newest_mtime_age_days(path: &Path) -> f64 {
         }
     }
     ((now_epoch_secs() - newest) / 86400.0).max(0.0)
+}
+
+/// Verify no nested subdirectory inside `root` crosses onto a different filesystem (`st_dev`),
+/// without ever following symlinks.
+pub fn assert_no_nested_mounts(root: &Path, expected_dev: u64) -> Result<(), ProtectedPathError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if meta.dev() != expected_dev {
+                    return Err(ProtectedPathError(format!(
+                        "Refusing deletion: nested mount point detected at {}",
+                        entry.path().display()
+                    )));
+                }
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safe recursive directory removal that verifies `st_dev == expected_dev` on every descended
+/// directory and never follows symlinks (prevents crossing nested bind/FUSE mounts).
+fn remove_dir_all_same_dev(dir: &Path, expected_dev: u64) -> Result<(), std::io::Error> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return fs::remove_file(dir);
+    }
+    if meta.dev() != expected_dev {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refused mount boundary crossing at {}", dir.display()),
+        ));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let em = fs::symlink_metadata(&p)?;
+        if em.file_type().is_symlink() || !em.is_dir() {
+            fs::remove_file(&p)?;
+        } else {
+            if em.dev() != expected_dev {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refused nested mount at {}", p.display()),
+                ));
+            }
+            remove_dir_all_same_dev(&p, expected_dev)?;
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 fn lexical_abspath(p: &Path) -> PathBuf {
@@ -145,6 +218,7 @@ pub struct SafeCleaner {
     console: Arc<Console>,
     pub dry_run: bool,
     lazy_open_handles: OnceLock<OpenHandlesSnapshot>,
+    root_cache: Mutex<HashMap<PathBuf, Option<(PathBuf, u64)>>>,
 }
 
 impl SafeCleaner {
@@ -173,7 +247,24 @@ impl SafeCleaner {
             console,
             dry_run,
             lazy_open_handles: OnceLock::new(),
+            root_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn resolve_allowed_root(&self, root: &Path) -> Option<(PathBuf, u64)> {
+        if let Ok(g) = self.root_cache.lock()
+            && let Some(cached) = g.get(root)
+        {
+            return cached.clone();
+        }
+        let val = fs::canonicalize(root).ok().and_then(|r_res| {
+            let st = fs::symlink_metadata(&r_res).ok()?;
+            Some((r_res, st.dev()))
+        });
+        if let Ok(mut g) = self.root_cache.lock() {
+            g.insert(root.to_path_buf(), val.clone());
+        }
+        val
     }
 
     fn check_protected(&self, candidate: &Path) -> Result<(), ProtectedPathError> {
@@ -242,14 +333,11 @@ impl SafeCleaner {
 
             let mut contained = false;
             for root in allowed_roots {
-                let Ok(r_res) = fs::canonicalize(root) else {
+                let Some((r_res, r_dev)) = self.resolve_allowed_root(root) else {
                     continue;
                 };
                 if link_path != r_res && link_path.starts_with(&r_res) {
-                    let Ok(r_st) = fs::symlink_metadata(&r_res) else {
-                        continue;
-                    };
-                    if parent_st.dev() != r_st.dev() {
+                    if parent_st.dev() != r_dev {
                         return Err(ProtectedPathError(format!(
                             "Symlink parent crosses mount point from {}: {}",
                             r_res.display(),
@@ -275,14 +363,11 @@ impl SafeCleaner {
 
         let mut contained = false;
         for root in allowed_roots {
-            let Ok(r_res) = fs::canonicalize(root) else {
+            let Some((r_res, r_dev)) = self.resolve_allowed_root(root) else {
                 continue;
             };
             if real != r_res && real.starts_with(&r_res) {
-                let Ok(r_st) = fs::symlink_metadata(&r_res) else {
-                    continue;
-                };
-                if lst.dev() != r_st.dev() {
+                if lst.dev() != r_dev {
                     return Err(ProtectedPathError(format!(
                         "Target crosses mount point from {}: {}",
                         r_res.display(),
@@ -378,9 +463,14 @@ impl SafeCleaner {
             ));
         }
 
+        // Always verify no nested mount point exists inside directory targets before deletion
+        if !is_link && lst.is_dir() {
+            assert_no_nested_mounts(&safe_path, lst.dev())?;
+        }
+
         if use_sudo {
             let p = run_cmd(
-                &["sudo", "rm", "-rf", "--", &safe_str],
+                &["sudo", "rm", "-rf", "--one-file-system", "--", &safe_str],
                 300.0,
                 Some(&self.env),
                 None,
@@ -402,20 +492,22 @@ impl SafeCleaner {
             ));
         }
 
-        match fs::remove_dir_all(&safe_path) {
+        match remove_dir_all_same_dev(&safe_path, lst.dev()) {
             Ok(()) => Ok((
                 true,
                 est,
                 format!("removed {} ({})", safe_path.display(), fmt_bytes(est)),
             )),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Re-check mount boundary so we never pass a mount-crossing dir to podman unshare
+                assert_no_nested_mounts(&safe_path, lst.dev())?;
                 let path_var = self.env.get("PATH").map(|s| s.as_str()).unwrap_or("");
                 if !allow_subuid || which_in_path("podman", path_var).is_none() {
                     return Err(ProtectedPathError(e.to_string()));
                 }
                 self.assert_safe(&safe_path, allowed_roots, false, true)?;
                 let p = run_cmd(
-                    &["podman", "unshare", "rm", "-rf", "--", &safe_str],
+                    &["podman", "unshare", "rm", "-rf", "--one-file-system", "--", &safe_str],
                     600.0,
                     Some(&self.env),
                     None,

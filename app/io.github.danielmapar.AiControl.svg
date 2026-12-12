@@ -1,23 +1,93 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#171b2e"/>
-      <stop offset="55%" stop-color="#1d2540"/>
-      <stop offset="100%" stop-color="#131726"/>
+    <!-- Deep obsidian-slate Adwaita squircle backdrop -->
+    <linearGradient id="bg" x1="12%" y1="6%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#17233a"/>
+      <stop offset="52%" stop-color="#10192b"/>
+      <stop offset="100%" stop-color="#090e1a"/>
     </linearGradient>
-    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#44e3c9"/>
-      <stop offset="50%" stop-color="#5ea0ff"/>
-      <stop offset="100%" stop-color="#b37aff"/>
+    <radialGradient id="ambient" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090e1a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="40%" stop-color="#93c5fd" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffc09f"/>
-      <stop offset="100%" stop-color="#e0663c"/>
+    <!-- Primary cyan-cobalt-emerald precision gauge sweep -->
+    <linearGradient id="arcGrad" x1="15%" y1="80%" x2="90%" y2="18%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="55%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <!-- Machined silver dial needle -->
+    <linearGradient id="needleGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="55%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+    <!-- Hub & console light-bar glow -->
+    <linearGradient id="barGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="hubGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
-  <rect x="10" y="10" width="108" height="108" rx="26" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
-  <circle cx="64" cy="64" r="38" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="9"/>
-  <path d="M64 26 A38 38 0 1 1 28.6 77.8" fill="none" stroke="url(#ring)" stroke-width="9" stroke-linecap="round"/>
-  <path d="M68 41 L51 67 H64 L60 87 L77 61 H64 Z" fill="url(#accent)"/>
+
+  <!-- Adwaita HIG 3D lower shadow base -->
+  <rect x="8" y="12" width="112" height="108" rx="28" fill="#050811"/>
+  <!-- Main squircle body -->
+  <rect x="8" y="8" width="112" height="108" rx="28" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="108" rx="28" fill="url(#ambient)"/>
+  <!-- Crisp machined glass border -->
+  <rect x="9.5" y="9.5" width="109" height="105" rx="26.5" fill="none" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- Subtle inner instrument dial recess -->
+  <circle cx="64" cy="59" r="41" fill="#070c16" fill-opacity="0.45"/>
+
+  <!-- Full 270-deg dark track (from 135 deg BL to 45 deg BR, center 64,59, r=34) -->
+  <path d="M 39.96 83.04 A 34 34 0 1 1 88.04 83.04"
+        fill="none" stroke="#ffffff" stroke-opacity="0.11" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Soft outer glow behind active arc -->
+  <path d="M 39.96 83.04 A 34 34 0 1 1 93.44 42.00"
+        fill="none" stroke="#22d3ee" stroke-opacity="0.22" stroke-width="16" stroke-linecap="round"/>
+
+  <!-- Sweeping active gauge arc (~76% power/cooling balance) -->
+  <path d="M 39.96 83.04 A 34 34 0 1 1 93.44 42.00"
+        fill="none" stroke="url(#arcGrad)" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Precision inner calibration ticks -->
+  <g stroke="#e2e8f0" stroke-opacity="0.34" stroke-width="2.2" stroke-linecap="round">
+    <line x1="47.0" y1="76.0" x2="49.8" y2="73.2"/>
+    <line x1="40.0" y1="59.0" x2="44.0" y2="59.0"/>
+    <line x1="47.0" y1="42.0" x2="49.8" y2="44.8"/>
+    <line x1="64.0" y1="35.0" x2="64.0" y2="39.0"/>
+    <line x1="81.0" y1="42.0" x2="78.2" y2="44.8"/>
+    <line x1="88.0" y1="59.0" x2="84.0" y2="59.0"/>
+    <line x1="81.0" y1="76.0" x2="78.2" y2="73.2"/>
+  </g>
+
+  <!-- Subtle needle shadow -->
+  <path d="M 59.8 55.6 L 81.8 41.2 A 2.4 2.4 0 0 1 84.5 44.8 L 67.4 64.2 Z"
+        fill="#000000" fill-opacity="0.45"/>
+
+  <!-- Machined brushed-silver tapered indicator needle pointing cleanly inside active arc -->
+  <path d="M 59.8 54.4 L 81.2 40.4 A 2.3 2.3 0 0 1 83.9 43.9 L 67.6 63.2 Z"
+        fill="url(#needleGrad)"/>
+
+  <!-- Precision center hub (bezel + cyan-emerald core) -->
+  <circle cx="64" cy="59" r="10.5" fill="#0d1526"/>
+  <circle cx="64" cy="59" r="8.0" fill="url(#hubGrad)"/>
+  <circle cx="64" cy="59" r="3.4" fill="#0d1526"/>
+
+  <!-- Alienware-inspired chassis console light-bar pill -->
+  <rect x="40" y="94" width="48" height="10" rx="5" fill="#22d3ee" fill-opacity="0.18"/>
+  <rect x="43" y="96" width="42" height="6" rx="3" fill="url(#barGrad)"/>
 </svg>

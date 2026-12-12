@@ -28,24 +28,91 @@ fn extract_dnf_upgrade_packages(raw: &serde_json::Value) -> Vec<serde_json::Valu
     Vec::new()
 }
 
+fn extract_json_slice(raw: &str) -> Option<&str> {
+    let idx = raw.find(|c| c == '[' || c == '{')?;
+    Some(raw[idx..].trim())
+}
+
+fn dir_has_fresh_file_ext(dir: &Path, ext: &str, max_age_secs: u64) -> bool {
+    let now = std::time::SystemTime::now();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && !p.is_symlink() {
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()) == Some(ext)
+                && let Ok(meta) = e.metadata()
+                && let Ok(mt) = meta.modified()
+                && let Ok(age) = now.duration_since(mt)
+                && age.as_secs() < max_age_secs
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn task_dnf_upgrade(ctx: &RunContext) -> TaskResult {
     let running_k = kernel_release();
     let before_k = ctx.newest_installed_kernel();
 
+    let persistent_cache = ctx.hp.cache.join("ai-control").join("dnf5-cache");
+    let has_fresh_persistent =
+        persistent_cache.is_dir() && dir_has_fresh_file_ext(&persistent_cache, "solv", 1800);
+
     let chk = if ctx.dry_run {
-        match tempfile::Builder::new().prefix("upd-dnf-dryrun-").tempdir() {
-            Ok(td) => {
-                let opt = format!("--setopt=cachedir={}", td.path().display());
-                ctx.run(
-                    &["dnf5", "check-upgrade", "--refresh", "-y", "--json", &opt],
-                    300.0,
-                )
-            }
-            Err(e) => {
-                return TaskResult::new("dnf", "system", "Fedora DNF5 packages", Status::Failed)
-                    .with_before_after(&before_k, &before_k)
-                    .with_sudo(true)
-                    .with_error(format!("tempdir failed: {e}"));
+        if has_fresh_persistent {
+            // Fast path (~0.4s, zero disk writes): reuse fresh user dnf5 solv cache
+            let opt = format!("--setopt=cachedir={}", persistent_cache.display());
+            ctx.run(
+                &["dnf5", "check-upgrade", "--cacheonly", "-y", "--json", &opt],
+                60.0,
+            )
+        } else if ctx.args.stream {
+            // Stream mode allows cache writes: populate persistent user dnf5 cache so future checks are < 0.5s
+            let _ = fs::create_dir_all(&persistent_cache);
+            let opt = format!("--setopt=cachedir={}", persistent_cache.display());
+            ctx.run(
+                &[
+                    "dnf5",
+                    "check-upgrade",
+                    "--refresh",
+                    "-y",
+                    "--json",
+                    "--setopt=max_parallel_downloads=10",
+                    &opt,
+                ],
+                300.0,
+            )
+        } else {
+            // Strict Gate S8 zero-mutation dry-run with cold cache: ephemeral tempdir
+            match tempfile::Builder::new().prefix("upd-dnf-dryrun-").tempdir() {
+                Ok(td) => {
+                    let opt = format!("--setopt=cachedir={}", td.path().display());
+                    ctx.run(
+                        &[
+                            "dnf5",
+                            "check-upgrade",
+                            "--refresh",
+                            "-y",
+                            "--json",
+                            "--setopt=max_parallel_downloads=10",
+                            &opt,
+                        ],
+                        300.0,
+                    )
+                }
+                Err(e) => {
+                    return TaskResult::new("dnf", "system", "Fedora DNF5 packages", Status::Failed)
+                        .with_before_after(&before_k, &before_k)
+                        .with_sudo(true)
+                        .with_error(format!("tempdir failed: {e}"));
+                }
             }
         }
     } else {
@@ -53,11 +120,22 @@ pub fn task_dnf_upgrade(ctx: &RunContext) -> TaskResult {
     };
 
     let mut pkgs = Vec::new();
-    if chk.code == 100 && !chk.stdout.trim().is_empty() {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&chk.stdout) {
-            pkgs = extract_dnf_upgrade_packages(&val);
+    if chk.code == 100 {
+        let parsed = extract_json_slice(&chk.stdout)
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        match parsed {
+            Some(val) => pkgs = extract_dnf_upgrade_packages(&val),
+            None => {
+                return TaskResult::new("dnf", "system", "Fedora DNF5 packages", Status::Failed)
+                    .with_before_after(&before_k, &before_k)
+                    .with_sudo(true)
+                    .with_error(format!(
+                        "dnf5 check-upgrade returned rc=100 with unparseable JSON: {}",
+                        snip(&chk.stdout, 180)
+                    ));
+            }
         }
-    } else if chk.code != 0 && chk.code != 100 {
+    } else if chk.code != 0 {
         return TaskResult::new("dnf", "system", "Fedora DNF5 packages", Status::Failed)
             .with_before_after(&before_k, &before_k)
             .with_sudo(true)
@@ -68,14 +146,14 @@ pub fn task_dnf_upgrade(ctx: &RunContext) -> TaskResult {
             ));
     }
 
-    if chk.code == 0 {
+    if chk.code == 0 || pkgs.is_empty() {
         return TaskResult::new("dnf", "system", "Fedora DNF5 packages", Status::UpToDate)
             .with_before_after(&before_k, &before_k)
             .with_sudo(true)
             .with_note("0 RPM upgrades available across all enabled repos");
     }
 
-    let count = pkgs.len().max(1);
+    let count = pkgs.len();
     if ctx.dry_run {
         let sample: Vec<String> = pkgs
             .iter()
@@ -124,6 +202,27 @@ pub fn task_dnf_upgrade(ctx: &RunContext) -> TaskResult {
         .with_note(format!("Upgraded {count} RPM package(s)"))
 }
 
+fn any_rpm_installed_since_boot(ctx: &RunContext) -> Option<bool> {
+    let uptime_raw = fs::read_to_string("/proc/uptime").ok()?;
+    let uptime_s: f64 = uptime_raw.split_whitespace().next()?.parse().ok()?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    let boot_epoch = (now_s - uptime_s).max(0.0) as u64;
+    let rpms = ctx.run(&["rpm", "-qa", "--qf", "%{INSTALLTIME}\n"], 15.0);
+    if rpms.code != 0 {
+        return None;
+    }
+    let cutoff = boot_epoch.saturating_sub(5);
+    Some(
+        rpms.stdout
+            .lines()
+            .filter_map(|l| l.trim().parse::<u64>().ok())
+            .any(|t| t > cutoff),
+    )
+}
+
 pub fn task_needs_restarting(ctx: &RunContext) -> TaskResult {
     let running_k = kernel_release();
     let newest_k = ctx.newest_installed_kernel();
@@ -135,43 +234,74 @@ pub fn task_needs_restarting(ctx: &RunContext) -> TaskResult {
         notes.push(format!("Kernel reboot pending: {running_k} -> {newest_k}"));
     }
 
-    // Run both cacheonly dnf5 needs-restarting queries concurrently!
-    let (nr, nrs) = io_join(
-        || ctx.run(&["dnf5", "needs-restarting", "--cacheonly", "--json"], 60.0),
-        || ctx.run(&["dnf5", "needs-restarting", "--cacheonly", "-s", "--json"], 60.0),
-    );
+    // Fast path (~40ms vs 5.3s): if ZERO RPM packages have been installed since boot,
+    // neither core libraries nor services could have been replaced under running processes.
+    let skip_dnf5 = any_rpm_installed_since_boot(ctx) == Some(false);
+    if !skip_dnf5 {
+        // Use `--disablerepo=*` so dnf5 inspects the local rpmdb without failing on empty user cache!
+        // Note: `dnf5 needs-restarting` returns exit code 1 when reboot IS required.
+        let (nr, nrs) = io_join(
+            || ctx.run(&["dnf5", "--disablerepo=*", "needs-restarting", "--json"], 60.0),
+            || {
+                ctx.run(
+                    &["dnf5", "--disablerepo=*", "needs-restarting", "-s", "--json"],
+                    60.0,
+                )
+            },
+        );
 
-    if nr.code == 0 && !nr.stdout.trim().is_empty()
-        && let Ok(data) = serde_json::from_str::<serde_json::Value>(&nr.stdout)
-    {
-        let entry = data
-            .as_array()
-            .and_then(|a| a.first())
-            .unwrap_or(&data);
-        if entry.get("reboot_required").and_then(|v| v.as_bool()) == Some(true) {
-            let pkgs: Vec<&str> = entry
-                .get("packages")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            let list_str = if pkgs.is_empty() {
-                "core libraries".to_string()
-            } else {
-                pkgs[..pkgs.len().min(8)].join(", ")
-            };
-            ctx.add_reboot_reason(format!("dnf5 needs-restarting: {list_str}"));
-            notes.push(format!("Core packages require reboot ({})", pkgs.len()));
+        if nr.code != 0 && nr.code != 1 {
+            return TaskResult::new(
+                "needs-restarting",
+                "system",
+                "Reboot & service restart check",
+                Status::Failed,
+            )
+            .with_before_after(&running_k, &newest_k)
+            .with_error(format!(
+                "dnf5 needs-restarting failed (rc={}): {}",
+                nr.code,
+                snip(&nr.stderr, 180)
+            ));
         }
-    }
 
-    if nrs.code == 0 && !nrs.stdout.trim().is_empty()
-        && let Ok(serde_json::Value::Array(svcs)) = serde_json::from_str(&nrs.stdout)
-    {
-        for s in svcs {
-            if let Some(name) = s.as_str() {
-                ctx.add_service_restart(name);
-            } else if let Some(name) = s.get("service").and_then(|v| v.as_str()) {
-                ctx.add_service_restart(name);
+        if let Some(js) = extract_json_slice(&nr.stdout)
+            && let Ok(data) = serde_json::from_str::<serde_json::Value>(js)
+        {
+            let entry = data
+                .as_array()
+                .and_then(|a| a.first())
+                .unwrap_or(&data);
+            if entry.get("reboot_required").and_then(|v| v.as_bool()) == Some(true) || nr.code == 1
+            {
+                let pkgs: Vec<&str> = entry
+                    .get("packages")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default();
+                let list_str = if pkgs.is_empty() {
+                    "core libraries".to_string()
+                } else {
+                    pkgs[..pkgs.len().min(8)].join(", ")
+                };
+                ctx.add_reboot_reason(format!("dnf5 needs-restarting: {list_str}"));
+                notes.push(format!("Core packages require reboot ({})", pkgs.len().max(1)));
+            }
+        } else if nr.code == 1 {
+            ctx.add_reboot_reason("dnf5 needs-restarting signaled reboot required");
+            notes.push("Core packages require reboot".to_string());
+        }
+
+        if (nrs.code == 0 || nrs.code == 1)
+            && let Some(js) = extract_json_slice(&nrs.stdout)
+            && let Ok(serde_json::Value::Array(svcs)) = serde_json::from_str(js)
+        {
+            for s in svcs {
+                if let Some(name) = s.as_str() {
+                    ctx.add_service_restart(name);
+                } else if let Some(name) = s.get("service").and_then(|v| v.as_str()) {
+                    ctx.add_service_restart(name);
+                }
             }
         }
     }
@@ -296,6 +426,23 @@ fn dkms_module_installed(dkms_stdout: &str, kver: &str) -> bool {
         .any(|ln| ln.contains(kver) && ln.contains(": installed"))
 }
 
+fn evdi_ko_present_for_kernel(kver: &str) -> bool {
+    for sub in ["extra", "updates", "weak-updates"] {
+        let dir = PathBuf::from(format!("/lib/modules/{kver}/{sub}"));
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                if let Some(s) = name.to_str()
+                    && s.starts_with("evdi.ko")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn task_displaylink_evdi(ctx: &RunContext) -> TaskResult {
     let inst = ctx.run(&["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", "displaylink"], 15.0);
     if inst.code != 0 {
@@ -315,11 +462,18 @@ pub fn task_displaylink_evdi(ctx: &RunContext) -> TaskResult {
         .unwrap_or(45);
     let newest_k = ctx.newest_installed_kernel();
 
-    // Run GitHub latest tag + DKMS status concurrently
-    let (tag_res, dkms_out) = io_join(
-        || ctx.http.github_latest_tag("displaylink-rpm", "displaylink-rpm"),
-        || ctx.run(&["dkms", "status", "-m", "evdi"], 20.0),
-    );
+    // Fast path: check `/lib/modules/<newest_k>/*/evdi.ko*` in pure Rust (< 0.1ms)
+    // and only invoke slow `dkms status` if the compiled kernel object isn't already installed!
+    let ko_fast_ok = evdi_ko_present_for_kernel(&newest_k);
+    let (tag_res, evdi_ok) = if ko_fast_ok {
+        (ctx.http.github_latest_tag("displaylink-rpm", "displaylink-rpm"), true)
+    } else {
+        let (t, d) = io_join(
+            || ctx.http.github_latest_tag("displaylink-rpm", "displaylink-rpm"),
+            || ctx.run(&["dkms", "status", "-m", "evdi"], 20.0),
+        );
+        (t, dkms_module_installed(&d.stdout, &newest_k))
+    };
     let rel_tag = match tag_res {
         Ok(t) => t,
         Err(e) => {
@@ -391,7 +545,6 @@ pub fn task_displaylink_evdi(ctx: &RunContext) -> TaskResult {
         }
     }
 
-    let evdi_ok = dkms_module_installed(&dkms_out.stdout, &newest_k);
     if !needs_rpm_upgrade && evdi_ok {
         return TaskResult::new(
             "displaylink",
@@ -526,6 +679,16 @@ pub fn task_fwupd(ctx: &RunContext) -> TaskResult {
             .with_before_after("current", "current")
             .with_sudo(true)
             .with_note("No LVFS firmware updates available");
+    }
+    if chk.code != 0 {
+        return TaskResult::new("fwupd", "drivers", "LVFS hardware firmware", Status::Failed)
+            .with_before_after("unknown", "unknown")
+            .with_sudo(true)
+            .with_error(format!(
+                "fwupdmgr get-updates failed (rc={}): {}",
+                chk.code,
+                snip(&chk.stderr, 180)
+            ));
     }
     let mut updates = Vec::new();
     if chk.code == 0 && !chk.stdout.trim().is_empty()
@@ -955,6 +1118,43 @@ fn collect_rpm_file_lines(root: &Path, cur: &Path, out: &mut Vec<String>) -> Res
     Ok(())
 }
 
+fn flatpak_scope_dir(ctx: &RunContext, is_sys: bool) -> PathBuf {
+    if is_sys {
+        PathBuf::from("/var/lib/flatpak")
+    } else {
+        ctx.hp.local_share.join("flatpak")
+    }
+}
+
+fn flatpak_scope_has_refs(base: &Path) -> bool {
+    for sub in ["app", "runtime"] {
+        if let Ok(mut rd) = fs::read_dir(base.join(sub))
+            && rd.next().is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn flatpak_summary_is_fresh(base: &Path, max_age_secs: u64) -> bool {
+    let now = std::time::SystemTime::now();
+    for cand in [base.join("repo/summaries"), base.join("repo/tmp")] {
+        if let Ok(rd) = fs::read_dir(&cand) {
+            for e in rd.flatten() {
+                if let Ok(meta) = e.metadata()
+                    && let Ok(mt) = meta.modified()
+                    && let Ok(age) = now.duration_since(mt)
+                    && age.as_secs() < max_age_secs
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn flatpak_scope(ctx: &RunContext, scope: &str) -> TaskResult {
     let is_sys = scope == "system";
     let tid = if is_sys { "flatpak-system" } else { "flatpak-user" };
@@ -963,17 +1163,63 @@ fn flatpak_scope(ctx: &RunContext, scope: &str) -> TaskResult {
         return TaskResult::new(tid, "flatpak", name, Status::Skipped)
             .with_note("flatpak not installed");
     }
+    let scope_dir = flatpak_scope_dir(ctx, is_sys);
+    if !flatpak_scope_has_refs(&scope_dir) {
+        return TaskResult::new(tid, "flatpak", name, Status::UpToDate)
+            .with_sudo(is_sys)
+            .with_note(format!("No {scope} Flatpaks installed"));
+    }
+
     let scope_flag = format!("--{scope}");
+    let use_cached = ctx.dry_run && flatpak_summary_is_fresh(&scope_dir, 1800);
     // Run installed list and remote updates concurrently!
     let (lst, upd_chk) = io_join(
         || ctx.run(&["flatpak", "list", &scope_flag, "--columns=application"], 30.0),
         || {
-            ctx.run(
-                &["flatpak", "remote-ls", "--updates", &scope_flag, "--columns=application,version,branch"],
-                120.0,
-            )
+            if use_cached {
+                ctx.run(
+                    &[
+                        "flatpak",
+                        "remote-ls",
+                        "--updates",
+                        "--cached",
+                        &scope_flag,
+                        "--columns=application,version,branch",
+                    ],
+                    30.0,
+                )
+            } else {
+                ctx.run(
+                    &[
+                        "flatpak",
+                        "remote-ls",
+                        "--updates",
+                        &scope_flag,
+                        "--columns=application,version,branch",
+                    ],
+                    120.0,
+                )
+            }
         },
     );
+    if lst.code != 0 {
+        return TaskResult::new(tid, "flatpak", name, Status::Failed)
+            .with_sudo(is_sys)
+            .with_error(format!(
+                "flatpak list failed (rc={}): {}",
+                lst.code,
+                snip(&lst.stderr, 160)
+            ));
+    }
+    if upd_chk.code != 0 {
+        return TaskResult::new(tid, "flatpak", name, Status::Failed)
+            .with_sudo(is_sys)
+            .with_error(format!(
+                "flatpak remote-ls --updates failed (rc={}): {}",
+                upd_chk.code,
+                snip(&upd_chk.stderr, 160)
+            ));
+    }
     let installed_refs: HashSet<String> = lst
         .stdout
         .lines()

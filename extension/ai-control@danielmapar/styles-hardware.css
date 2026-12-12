@@ -1,70 +1,81 @@
-/* AI Control Center — Tab 2 (Hardware: Fans, Power & Thermals, AlienFX Lights).
- * Every class is prefixed .ac-hw- so it composes cleanly alongside styles-core.css (.ac-).
+/* AI Control Center — Tab 2 (Hardware: Cooling, Performance & AlienFX Lighting).
+ * Cohesive cyan-cobalt accent (#0ea5e9 → #3b82f6) with semantic amber/coral for high-heat/max actions.
+ * Max Temp Guard classes (.ac-hw-guard-card, .ac-hw-guard-badge*) preserved identically.
  */
 
-/* ---------- sub-tab bar (Fans | Power | Lights) ---------- */
-
 .ac-hw-root { spacing: 9px; }
+
+/* ---------- sub-tab bar (Cooling | Performance | Lighting) ---------- */
 
 .ac-hw-subtabs {
   spacing: 3px;
   padding: 3px;
   border-radius: 11px;
-  background-color: rgba(0, 0, 0, 0.24);
+  background-color: rgba(0, 0, 0, 0.26);
 }
 .ac-hw-subtab {
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-radius: 8px;
-  font-size: 0.78em;
-  font-weight: 800;
-  color: rgba(255, 255, 255, 0.62);
+  font-size: 0.81em;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.66);
   transition-duration: 140ms;
 }
 .ac-hw-subtab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
 .ac-hw-subtab:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #19b7d6;
-  background-gradient-end: #3b7cf5;
-}
-.ac-hw-subtab.ac-hw-sub-power:checked {
-  background-gradient-start: #f29f3d;
-  background-gradient-end: #e84e43;
-}
-.ac-hw-subtab.ac-hw-sub-lights:checked {
-  background-gradient-start: #8e5cf6;
-  background-gradient-end: #d946ef;
+  background-gradient-start: #0ea5e9;
+  background-gradient-end: #3b82f6;
 }
 
 /* ---------- compact live thermal strip ---------- */
 
-.ac-hw-thermals { spacing: 7px; }
+.ac-hw-thermals { spacing: 8px; }
 .ac-hw-metric {
   spacing: 6px;
-  padding: 6px 10px;
+  padding: 7px 11px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
   background-color: rgba(255, 255, 255, 0.045);
 }
-.ac-hw-dot { width: 7px; height: 7px; border-radius: 999px; }
-.ac-hw-dot-cpu { background-color: #38d9f5; }
-.ac-hw-dot-gpu { background-color: #57d98a; }
-.ac-hw-dot-rgb { background-color: #c084fc; }
-.ac-hw-metric-key { font-size: 0.72em; font-weight: 800; color: rgba(255, 255, 255, 0.54); }
-.ac-hw-metric-val { font-size: 0.9em; font-weight: 800; font-feature-settings: "tnum"; }
-.ac-hw-metric-sub { font-size: 0.74em; color: rgba(255, 255, 255, 0.56); font-feature-settings: "tnum"; }
+.ac-hw-dot { width: 8px; height: 8px; border-radius: 999px; }
+.ac-hw-dot-cpu { background-color: #22d3ee; }
+.ac-hw-dot-gpu { background-color: #34d399; }
+.ac-hw-dot-rgb { background-color: #a78bfa; }
+.ac-hw-metric-key { font-size: 0.78em; font-weight: 800; color: rgba(255, 255, 255, 0.58); }
+.ac-hw-metric-val { font-size: 0.94em; font-weight: 800; font-feature-settings: "tnum"; }
+.ac-hw-metric-sub { font-size: 0.79em; color: rgba(255, 255, 255, 0.62); font-feature-settings: "tnum"; }
 
-/* ---------- notices ---------- */
+/* ---------- notices & sticky error banner ---------- */
 
 .ac-hw-notice {
   spacing: 6px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background-color: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.28);
+}
+.ac-hw-notice-title { font-size: 0.84em; font-weight: 800; color: #fde68a; }
+.ac-hw-notice-text { font-size: 0.79em; color: rgba(255, 255, 255, 0.76); }
+
+.ac-hw-err-banner {
+  spacing: 8px;
   padding: 8px 11px;
   border-radius: 12px;
-  background-color: rgba(246, 196, 83, 0.13);
-  border: 1px solid rgba(246, 196, 83, 0.25);
+  background-color: rgba(248, 113, 113, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.36);
 }
-.ac-hw-notice-title { font-size: 0.8em; font-weight: 800; color: #ffe6ad; }
-.ac-hw-notice-text { font-size: 0.73em; color: rgba(255, 255, 255, 0.72); }
+.ac-hw-err-text { font-size: 0.79em; font-weight: 700; color: #fecaca; }
+.ac-hw-err-close {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.92em;
+  font-weight: 800;
+  color: #fecaca;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+.ac-hw-err-close:hover { background-color: rgba(255, 255, 255, 0.18); color: #ffffff; }
 
 /* ---------- cards ---------- */
 
@@ -72,16 +83,16 @@
 
 .ac-hw-card {
   spacing: 8px;
-  padding: 10px 12px;
+  padding: 11px 12px;
   border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
   background-color: rgba(255, 255, 255, 0.045);
 }
 .ac-hw-card-head { spacing: 6px; }
-.ac-hw-card-title { font-size: 0.86em; font-weight: 800; }
+.ac-hw-card-title { font-size: 0.88em; font-weight: 800; }
 .ac-hw-card-sub {
-  font-size: 0.74em;
-  color: rgba(255, 255, 255, 0.54);
+  font-size: 0.79em;
+  color: rgba(255, 255, 255, 0.60);
   font-feature-settings: "tnum";
 }
 
@@ -90,14 +101,14 @@
 .ac-hw-fan-top { spacing: 7px; }
 .ac-hw-fan-name { font-size: 0.88em; font-weight: 800; }
 .ac-hw-fan-rpm {
-  font-size: 1.02em;
+  font-size: 1.00em;
   font-weight: 800;
   color: #dff8ff;
   font-feature-settings: "tnum";
 }
 .ac-hw-fan-meta {
-  font-size: 0.72em;
-  color: rgba(255, 255, 255, 0.52);
+  font-size: 0.78em;
+  color: rgba(255, 255, 255, 0.58);
   font-feature-settings: "tnum";
 }
 
@@ -108,111 +119,113 @@
   background-color: rgba(0, 0, 0, 0.24);
 }
 .ac-hw-mode-btn {
-  padding: 4px 6px;
+  padding: 5px 6px;
   border-radius: 7px;
-  font-size: 0.75em;
+  font-size: 0.78em;
   font-weight: 700;
-  color: rgba(255, 255, 255, 0.64);
+  color: rgba(255, 255, 255, 0.66);
   transition-duration: 120ms;
 }
 .ac-hw-mode-btn:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
 .ac-hw-mode-btn:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #19b7d6;
-  background-gradient-end: #3b7cf5;
+  background-gradient-start: #0ea5e9;
+  background-gradient-end: #3b82f6;
 }
 .ac-hw-mode-btn.ac-hw-mode-max:checked {
-  background-gradient-start: #f29f3d;
-  background-gradient-end: #e84e43;
+  background-gradient-start: #f59e0b;
+  background-gradient-end: #ef4444;
 }
 .ac-hw-mode-btn.ac-hw-mode-auto:checked {
   background-gradient-direction: none;
-  background-color: rgba(255, 255, 255, 0.18);
+  background-color: rgba(255, 255, 255, 0.20);
 }
 .ac-hw-mode-btn:insensitive { opacity: 0.4; }
 
 .ac-hw-slider-row { spacing: 7px; }
 .ac-hw-step-btn {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   border-radius: 8px;
-  font-size: 0.9em;
+  font-size: 0.92em;
   font-weight: 800;
   color: #ffffff;
-  background-color: rgba(255, 255, 255, 0.09);
+  background-color: rgba(255, 255, 255, 0.10);
 }
 .ac-hw-step-btn:hover { background-color: rgba(255, 255, 255, 0.18); }
 .ac-hw-step-btn:active { background-color: rgba(255, 255, 255, 0.26); }
 .ac-hw-step-btn:insensitive { opacity: 0.38; }
 
-.ac-hw-bar { height: 18px; border-radius: 9px; }
+.ac-hw-bar { height: 20px; border-radius: 10px; }
 .ac-hw-bar-slim { height: 7px; border-radius: 4px; }
 
 .ac-hw-target-row { spacing: 6px; }
 .ac-hw-target-label {
-  font-size: 0.74em;
+  font-size: 0.79em;
   font-weight: 700;
   color: #9beaff;
   font-feature-settings: "tnum";
 }
 .ac-hw-flag-chip {
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
-  font-size: 0.68em;
+  font-size: 0.76em;
   font-weight: 800;
-  color: #ffd88a;
-  background-color: rgba(246, 196, 83, 0.16);
+  color: #fde68a;
+  background-color: rgba(251, 191, 36, 0.17);
 }
 
 .ac-hw-apply-btn {
-  padding: 3px 10px;
-  border-radius: 7px;
-  font-size: 0.72em;
+  padding: 4px 11px;
+  border-radius: 8px;
+  font-size: 0.78em;
   font-weight: 800;
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #19b7d6;
-  background-gradient-end: #3b7cf5;
+  background-gradient-start: #0ea5e9;
+  background-gradient-end: #3b82f6;
   transition-duration: 120ms;
 }
-.ac-hw-apply-btn:hover { background-gradient-start: #28cbf0; background-gradient-end: #5290ff; }
+.ac-hw-apply-btn:hover { background-gradient-start: #22d3ee; background-gradient-end: #5290ff; }
 .ac-hw-apply-btn:insensitive { opacity: 0.4; }
 .ac-hw-apply-btn.ac-hw-apply-done {
-  background-gradient-start: #1fbf75;
-  background-gradient-end: #169c60;
+  background-gradient-start: #10b981;
+  background-gradient-end: #059669;
 }
 
 .ac-hw-feedback {
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-radius: 10px;
-  font-size: 0.74em;
+  font-size: 0.79em;
   font-weight: 700;
-  color: #bdf7d5;
-  background-color: rgba(34, 211, 138, 0.14);
-  border: 1px solid rgba(34, 211, 138, 0.28);
+  color: #a7f3d0;
+  background-color: rgba(52, 211, 153, 0.13);
+  border: 1px solid rgba(52, 211, 153, 0.28);
 }
 
+/* ---------- Max Temp Guard card (preserved as-is) ---------- */
+
 .ac-hw-guard-card {
-  border: 1px solid rgba(25, 183, 214, 0.22);
-  background-color: rgba(25, 183, 214, 0.06);
+  border: 1px solid rgba(25, 183, 214, 0.24);
+  background-color: rgba(25, 183, 214, 0.07);
 }
 .ac-hw-guard-card.ac-hw-guard-clamping {
   border: 1px solid rgba(242, 159, 61, 0.48);
   background-color: rgba(242, 159, 61, 0.13);
 }
 .ac-hw-guard-badge {
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: 0.7em;
+  font-size: 0.78em;
   font-weight: 800;
-  color: rgba(255, 255, 255, 0.65);
-  background-color: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.68);
+  background-color: rgba(255, 255, 255, 0.09);
   font-feature-settings: "tnum";
 }
 .ac-hw-guard-badge-ok {
   color: #9beaff;
-  background-color: rgba(25, 183, 214, 0.2);
+  background-color: rgba(25, 183, 214, 0.22);
 }
 .ac-hw-guard-badge-hot {
   color: #ffe2a8;
@@ -221,16 +234,16 @@
 
 /* ---------- buttons & chips ---------- */
 
-.ac-hw-btn-row { spacing: 6px; }
-.ac-hw-pill-row { spacing: 4px; }
+.ac-hw-btn-row { spacing: 7px; }
+.ac-hw-pill-row { spacing: 5px; }
 
 .ac-hw-btn {
-  padding: 6px 10px;
+  padding: 7px 11px;
   border-radius: 999px;
-  font-size: 0.79em;
-  font-weight: 800;
+  font-size: 0.81em;
+  font-weight: 700;
   color: #ffffff;
-  background-color: rgba(255, 255, 255, 0.09);
+  background-color: rgba(255, 255, 255, 0.10);
   transition-duration: 120ms;
 }
 .ac-hw-btn:hover { background-color: rgba(255, 255, 255, 0.17); }
@@ -239,46 +252,35 @@
 
 .ac-hw-btn-fire {
   background-gradient-direction: horizontal;
-  background-gradient-start: #f29f3d;
-  background-gradient-end: #e84e43;
+  background-gradient-start: #f59e0b;
+  background-gradient-end: #ef4444;
 }
-.ac-hw-btn-fire:hover { background-gradient-start: #ffb254; background-gradient-end: #f66257; }
-
-.ac-hw-btn-rgb {
-  background-gradient-direction: horizontal;
-  background-gradient-start: #8e5cf6;
-  background-gradient-end: #d946ef;
-}
-.ac-hw-btn-rgb:hover { background-gradient-start: #a174ff; background-gradient-end: #e866fa; }
+.ac-hw-btn-fire:hover { background-gradient-start: #fbbf24; background-gradient-end: #f87171; }
 
 .ac-hw-chip {
-  padding: 4px 7px;
+  padding: 6px 8px;
   border-radius: 8px;
-  font-size: 0.73em;
+  font-size: 0.78em;
   font-weight: 700;
-  color: rgba(255, 255, 255, 0.72);
-  background-color: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.76);
+  background-color: rgba(255, 255, 255, 0.08);
   font-feature-settings: "tnum";
   transition-duration: 110ms;
 }
-.ac-hw-chip:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.15); }
+.ac-hw-chip:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.16); }
 .ac-hw-chip:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #f29f3d;
-  background-gradient-end: #e84e43;
+  background-gradient-start: #f59e0b;
+  background-gradient-end: #ef4444;
 }
 .ac-hw-chip.ac-hw-chip-cyan:checked {
-  background-gradient-start: #19b7d6;
-  background-gradient-end: #3b7cf5;
-}
-.ac-hw-chip.ac-hw-chip-rgb:checked {
-  background-gradient-start: #8e5cf6;
-  background-gradient-end: #d946ef;
+  background-gradient-start: #0ea5e9;
+  background-gradient-end: #3b82f6;
 }
 .ac-hw-chip.ac-hw-chip-muted:checked {
   background-gradient-direction: none;
-  background-color: rgba(255, 255, 255, 0.2);
+  background-color: rgba(255, 255, 255, 0.22);
 }
 .ac-hw-chip:insensitive { opacity: 0.4; }
 
@@ -286,15 +288,15 @@
 
 .ac-hw-power-row {
   spacing: 6px;
-  padding-top: 6px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
 }
 .ac-hw-power-row:first-child { padding-top: 0; border-top-width: 0; }
-.ac-hw-power-label { font-size: 0.79em; font-weight: 700; color: rgba(255, 255, 255, 0.84); }
+.ac-hw-power-label { font-size: 0.81em; font-weight: 700; color: rgba(255, 255, 255, 0.86); }
 .ac-hw-power-val {
-  font-size: 0.8em;
+  font-size: 0.81em;
   font-weight: 800;
-  color: #ffd59e;
+  color: #7dd3fc;
   font-feature-settings: "tnum";
 }
 
@@ -302,45 +304,45 @@
   spacing: 8px;
   padding: 11px 12px;
   border-radius: 14px;
-  border: 1px solid rgba(242, 159, 61, 0.25);
-  background-color: rgba(242, 159, 61, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.24);
+  background-color: rgba(251, 191, 36, 0.07);
 }
 .ac-hw-uncap.ac-hw-uncapped-on {
-  border: 1px solid rgba(232, 78, 67, 0.5);
-  background-color: rgba(232, 78, 67, 0.15);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  background-color: rgba(248, 113, 113, 0.14);
 }
 
 .ac-hw-sensor-chip {
-  padding: 4px 7px;
+  padding: 5px 7px;
   border-radius: 8px;
-  background-color: rgba(255, 255, 255, 0.05);
-  font-size: 0.72em;
-  color: rgba(255, 255, 255, 0.72);
+  background-color: rgba(255, 255, 255, 0.06);
+  font-size: 0.78em;
+  color: rgba(255, 255, 255, 0.78);
   font-feature-settings: "tnum";
 }
 
 /* ---------- AlienFX RGB lights swatches ---------- */
 
-.ac-hw-swatch-row { spacing: 5px; }
+.ac-hw-swatch-row { spacing: 6px; }
 .ac-hw-swatch {
-  padding: 5px 6px;
+  padding: 6px 6px;
   border-radius: 9px;
-  font-size: 0.72em;
+  font-size: 0.78em;
   font-weight: 700;
-  color: rgba(255, 255, 255, 0.82);
-  background-color: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.84);
+  background-color: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.07);
 }
-.ac-hw-swatch:hover { background-color: rgba(255, 255, 255, 0.14); color: #ffffff; }
+.ac-hw-swatch:hover { background-color: rgba(255, 255, 255, 0.15); color: #ffffff; }
 .ac-hw-swatch:checked {
-  border: 1px solid rgba(255, 255, 255, 0.65);
-  background-color: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.75);
+  background-color: rgba(34, 211, 238, 0.16);
   color: #ffffff;
 }
 .ac-hw-swatch-inner { spacing: 5px; }
 .ac-hw-swatch-dot {
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.35);
 }
