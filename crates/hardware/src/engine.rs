@@ -1631,6 +1631,12 @@ impl ControlEngine {
         }
 
         let gpu_snap = st.hw.read_gpu();
+        if st.defaults.gpu_default_w.is_none()
+            && let Some(dw) = gpu_snap.as_ref().and_then(|g| g.default_w)
+        {
+            st.defaults.gpu_default_w = Some(dw);
+            st.hw.update_boot_default_gpu_w(dw);
+        }
         let gpu_temp_c = gpu_snap.as_ref().and_then(|g| g.temp_c);
         let hot = match (cpu_temp_c, gpu_temp_c) {
             (Some(c), Some(g)) => Some(c.max(g)),
@@ -1893,7 +1899,14 @@ impl ControlEngine {
                 st.gpu_tier2_since = None;
                 st.gpu_guard_tier = 0;
                 if prev_gpu_tier > 0 && st.hw.probe_gpu_writable() {
-                    if let Some(w) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w) {
+                    let target_w = st
+                        .cfg
+                        .data
+                        .power
+                        .gpu_limit_w
+                        .or(st.defaults.gpu_default_w)
+                        .or_else(|| gpu_snap.as_ref().and_then(|g| g.default_w));
+                    if let Some(w) = target_w {
                         let _ = st.hw.restore_gpu_power_limit_w(w);
                     }
                 }
@@ -1904,10 +1917,17 @@ impl ControlEngine {
                 st.gpu_guard_tier = 0;
                 st.gpu_tier2_since = None;
                 st.gpu_sensor_miss_ticks = 0;
-                if st.hw.probe_gpu_writable()
-                    && let Some(w) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w)
-                {
-                    let _ = st.hw.restore_gpu_power_limit_w(w);
+                if st.hw.probe_gpu_writable() {
+                    let target_w = st
+                        .cfg
+                        .data
+                        .power
+                        .gpu_limit_w
+                        .or(st.defaults.gpu_default_w)
+                        .or_else(|| st.hw.read_gpu().and_then(|g| g.default_w));
+                    if let Some(w) = target_w {
+                        let _ = st.hw.restore_gpu_power_limit_w(w);
+                    }
                 }
             }
         }
@@ -2022,13 +2042,20 @@ impl ControlEngine {
         {
             let _ = st.hw.set_epp(epp);
         }
-        if st.hw.probe_gpu_writable()
-            && let Some(gw) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w)
-        {
-            let _ = st.hw.restore_gpu_power_limit_w(gw);
+        if st.gpu_guard_tier == 0 && st.hw.probe_gpu_writable() {
+            let target_w = st
+                .cfg
+                .data
+                .power
+                .gpu_limit_w
+                .or(st.defaults.gpu_default_w)
+                .or_else(|| st.hw.read_gpu().and_then(|g| g.default_w));
+            if let Some(gw) = target_w {
+                let _ = st.hw.restore_gpu_power_limit_w(gw);
+            }
         }
-        // Restore boot platform_profile when guard releases and user hasn't pinned a profile
-        // (unless manual fans require staying off `performance` on non-G-Mode x17 R2).
+        // Restore boot platform_profile only when guard fan floor is also inactive (avoids
+        // switching to `performance` and straight back while pre-cooling fans are active).
         let any_manual = st
             .cfg
             .data
@@ -2036,6 +2063,7 @@ impl ControlEngine {
             .values()
             .any(|f| matches!(f.mode, FanMode::Boost | FanMode::Rpm | FanMode::Max));
         if !any_manual
+            && st.guard_fan_floor == 0
             && st.cfg.data.power.profile.is_none()
             && let Some(ref prof) = st.defaults.profile.clone()
         {
@@ -2371,10 +2399,14 @@ impl ControlEngine {
                     st.managed_gpu = true;
                 }
             } else if st.managed_gpu {
-                if st.hw.probe_gpu_writable()
-                    && let Some(d) = st.defaults.gpu_default_w
-                {
-                    let _ = st.hw.restore_gpu_power_limit_w(d);
+                if st.hw.probe_gpu_writable() {
+                    let target_w = st
+                        .defaults
+                        .gpu_default_w
+                        .or_else(|| st.hw.read_gpu().and_then(|g| g.default_w));
+                    if let Some(d) = target_w {
+                        let _ = st.hw.restore_gpu_power_limit_w(d);
+                    }
                 }
                 st.managed_gpu = false;
             }
@@ -2392,6 +2424,12 @@ impl ControlEngine {
         poll_gpu: bool,
     ) -> Snapshot {
         let gpu_snap = if poll_gpu { st.hw.read_gpu() } else { None };
+        if st.defaults.gpu_default_w.is_none()
+            && let Some(dw) = gpu_snap.as_ref().and_then(|g| g.default_w)
+        {
+            st.defaults.gpu_default_w = Some(dw);
+            st.hw.update_boot_default_gpu_w(dw);
+        }
         let (cpu_temp_c, cpu_crit_c) = st.hw.cpu_temp_and_crit();
         let temps = st.hw.read_temps(gpu_snap.as_ref());
         let mut power = st.hw.power_telemetry(gpu_snap.as_ref(), false);

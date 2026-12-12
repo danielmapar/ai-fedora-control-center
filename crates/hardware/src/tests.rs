@@ -1434,6 +1434,34 @@ fn socket_lock_free_get_state_flock_and_line_cap() {
 }
 
 #[test]
+fn suspended_gpu_does_not_permanently_disable_probe_and_cpu_max_never_shrinks() {
+    use crate::hardware::Hardware;
+    let fx = TempFixture::new("gpu_suspend_and_pl_max");
+    let gpu_pci = fx.root.join("pci/0000:01:00.0");
+    fs::create_dir_all(gpu_pci.join("power")).unwrap();
+    write(&gpu_pci.join("vendor"), "0x10de\n");
+    write(&gpu_pci.join("class"), "0x030000\n");
+    write(&gpu_pci.join("power/runtime_status"), "suspended\n");
+
+    let mut roots = fx.sysfs.clone();
+    roots.enable_nvml = true;
+    let mut hw = Hardware::new(roots, true);
+    // While suspended: probe returns false without poisoning `gpu_writable = Some(false)`
+    assert!(!hw.probe_gpu_writable());
+    assert!(hw.read_gpu().is_none());
+
+    // Even if RAPL limits are clamped down to 30W/45W and refresh_devices() runs,
+    // `cpu_pl_max_w` MUST NEVER shrink below previously discovered 195W!
+    let initial_max = hw.cpu_pl_max_w();
+    assert_eq!(initial_max, 195);
+    fx.write_rel("powercap/intel-rapl:0/constraint_0_power_limit_uw", "30000000");
+    fx.write_rel("powercap/intel-rapl:0/constraint_1_power_limit_uw", "45000000");
+    let _ = fs::remove_dir_all(fx.root.join("pci/0000:00:04.0/power_limits"));
+    hw.refresh_devices();
+    assert_eq!(hw.cpu_pl_max_w(), 195);
+}
+
+#[test]
 fn rpm_rate_limiting_prevents_double_stepping() {
     let mut ctrl = RpmController::default();
     let t0 = Instant::now();

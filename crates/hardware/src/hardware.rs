@@ -29,6 +29,7 @@ const PROFILE_FORCE_COOLDOWN: Duration = Duration::from_secs(10);
 const PROFILE_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const GPU_WRITE_COOLDOWN: Duration = Duration::from_secs(5);
 const GPU_FAIL_BACKOFF: Duration = Duration::from_secs(60);
+const NVML_OPEN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct SysfsRoots {
@@ -194,6 +195,7 @@ pub struct Hardware {
     profile_backoff_until: Option<Instant>,
     last_gpu_write_at: Option<Instant>,
     gpu_backoff_until: Option<Instant>,
+    last_nvml_open_attempt: Option<Instant>,
     gpu_pci_runtime_status_path: Option<PathBuf>,
     model_name: String,
     dry_run: bool,
@@ -302,7 +304,7 @@ impl Hardware {
             rapl_msr_pkg: None,
             rapl_mmio_pkg: None,
             proc_thermal_dir: None,
-            cpu_pl_max_w: 195,
+            cpu_pl_max_w: 0,
             cached_profile_choices: Vec::new(),
             cached_gov_choices: Vec::new(),
             cached_epp_choices: Vec::new(),
@@ -335,6 +337,7 @@ impl Hardware {
             profile_backoff_until: None,
             last_gpu_write_at: None,
             gpu_backoff_until: None,
+            last_nvml_open_attempt: None,
             gpu_pci_runtime_status_path: None,
             model_name: String::new(),
             dry_run,
@@ -405,7 +408,8 @@ impl Hardware {
         self.rapl_msr_pkg = self.find_rapl_pkg("intel-rapl:");
         self.rapl_mmio_pkg = self.find_rapl_pkg("intel-rapl-mmio:");
         self.proc_thermal_dir = self.find_proc_thermal();
-        self.cpu_pl_max_w = self.detect_cpu_pl_max_w();
+        let detected_max = self.detect_cpu_pl_max_w();
+        self.cpu_pl_max_w = self.cpu_pl_max_w.max(detected_max);
         self.model_name = read_trimmed(&self.roots.dmi_id.join("product_name"))
             .unwrap_or_else(|| "Linux Workstation".to_string());
 
@@ -595,9 +599,25 @@ impl Hardware {
             }
         }
 
-        if self.roots.enable_nvml && self.nvml.is_none() && !self.is_gpu_pci_suspended() {
-            self.nvml = NvmlClient::open();
+        self.ensure_nvml_open();
+    }
+
+    /// Lazily open NVML when enabled and the dGPU is awake (with 10s retry backoff),
+    /// so starting the daemon while the dGPU is RTD3-suspended never disables GPU telemetry
+    /// or GPU Thermal Guard once the dGPU later wakes up.
+    fn ensure_nvml_open(&mut self) {
+        if !self.roots.enable_nvml || self.nvml.is_some() || self.is_gpu_pci_suspended() {
+            return;
         }
+        let now = Instant::now();
+        if self
+            .last_nvml_open_attempt
+            .is_some_and(|t| now.duration_since(t) < NVML_OPEN_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.last_nvml_open_attempt = Some(now);
+        self.nvml = NvmlClient::open();
     }
 
     fn find_rapl_pkg(&self, prefix: &str) -> Option<PathBuf> {
@@ -1305,11 +1325,13 @@ impl Hardware {
     }
 
     /// Medium-tier (1000ms TTL) cached NVML read, invalidated immediately on GPU writes.
-    /// Returns `None` without waking the dGPU if PCI runtime PM reports `suspended`.
+    /// Returns `None` without waking the dGPU if PCI runtime PM reports `suspended`,
+    /// and lazily opens NVML once the dGPU wakes up.
     pub fn read_gpu(&mut self) -> Option<NvmlSnapshot> {
         if self.is_gpu_pci_suspended() {
             return None;
         }
+        self.ensure_nvml_open();
         let now = Instant::now();
         if let Some((ts, ref snap)) = self.cached_gpu
             && now.duration_since(ts) < GPU_CACHE_TTL
@@ -1328,11 +1350,16 @@ impl Hardware {
         if let Some(w) = self.gpu_writable {
             return w;
         }
+        if !self.roots.enable_nvml {
+            self.gpu_writable = Some(false);
+            return false;
+        }
         if self.is_gpu_pci_suspended() {
             return false;
         }
+        self.ensure_nvml_open();
         let Some(client) = &self.nvml else {
-            self.gpu_writable = Some(false);
+            // Do NOT cache `Some(false)` just because NVML hasn't opened yet!
             return false;
         };
         let snap = client.snapshot();
@@ -1373,11 +1400,8 @@ impl Hardware {
         {
             return Err("GPU power limit write rate-limited".into());
         }
-        if self.roots.enable_nvml && self.nvml.is_none() && !self.is_gpu_pci_suspended() {
-            self.nvml = NvmlClient::open();
-        }
+        self.ensure_nvml_open();
         let Some(client) = &self.nvml else {
-            self.gpu_writable = Some(false);
             return Err("NVIDIA NVML unavailable".into());
         };
         let snap = client.snapshot();
@@ -1597,6 +1621,32 @@ impl Hardware {
         (hardware, speed, true, boot_id)
     }
 
+    /// Backfill `gpu_default_w` in `/run/ai-control/boot-defaults.json` on the first wake of
+    /// a dGPU that was RTD3-suspended at daemon startup.
+    pub fn update_boot_default_gpu_w(&self, default_w: u32) {
+        let boot_id = read_boot_id(&self.roots.proc_roots);
+        let path = &self.roots.boot_defaults_path;
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(mut bundle) = serde_json::from_str::<BootDefaultsBundle>(&raw) else {
+            return;
+        };
+        if bundle.boot_id != boot_id || bundle.hardware.gpu_default_w.is_some() {
+            return;
+        }
+        bundle.hardware.gpu_default_w = Some(default_w);
+        if let Ok(json) = serde_json::to_string_pretty(&bundle) {
+            let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+            if let Ok(mut f) = File::create(&tmp)
+                && f.write_all(json.as_bytes()).is_ok()
+                && f.sync_all().is_ok()
+            {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
     /// Read existing boot-captured defaults for the current `boot_id` WITHOUT creating or
     /// overwriting the file (used in safe mode and `--restore-defaults` shutdown recovery).
     pub fn load_existing_boot_defaults(&self) -> Option<(HardwareDefaults, SpeedDefaults)> {
@@ -1682,15 +1732,19 @@ impl Hardware {
         let Some((defaults, _)) = hw.load_existing_boot_defaults() else {
             return Ok(false);
         };
-        // Only open NVML during crash restore if boot defaults recorded a GPU limit AND the GPU is awake.
-        if defaults.gpu_default_w.is_some() && !hw.is_gpu_pci_suspended() {
+        // Always restore CPU RAPL, P-State, turbo, governor, EPP, profile & fans FIRST so an
+        // NVML hang can NEVER block CPU/fan crash recovery before TimeoutStopSec!
+        hw.restore_hardware_defaults(&defaults);
+        // Then restore GPU limit only if boot defaults recorded one AND the GPU is awake.
+        if let Some(gw) = defaults.gpu_default_w
+            && !hw.is_gpu_pci_suspended()
+        {
             hw.roots.enable_nvml = true;
             hw.nvml = NvmlClient::open();
             if hw.probe_gpu_writable() {
-                let _ = hw.restore_gpu_power_limit_w(defaults.gpu_default_w.unwrap_or(125));
+                let _ = hw.restore_gpu_power_limit_w(gw);
             }
         }
-        hw.restore_hardware_defaults(&defaults);
         Ok(true)
     }
 
