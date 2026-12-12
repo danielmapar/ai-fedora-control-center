@@ -1894,7 +1894,7 @@ impl ControlEngine {
                 st.gpu_guard_tier = 0;
                 if prev_gpu_tier > 0 && st.hw.probe_gpu_writable() {
                     if let Some(w) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w) {
-                        let _ = st.hw.set_gpu_power_limit_w(w);
+                        let _ = st.hw.restore_gpu_power_limit_w(w);
                     }
                 }
             }
@@ -1907,7 +1907,7 @@ impl ControlEngine {
                 if st.hw.probe_gpu_writable()
                     && let Some(w) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w)
                 {
-                    let _ = st.hw.set_gpu_power_limit_w(w);
+                    let _ = st.hw.restore_gpu_power_limit_w(w);
                 }
             }
         }
@@ -2025,7 +2025,21 @@ impl ControlEngine {
         if st.hw.probe_gpu_writable()
             && let Some(gw) = st.cfg.data.power.gpu_limit_w.or(st.defaults.gpu_default_w)
         {
-            let _ = st.hw.set_gpu_power_limit_w(gw);
+            let _ = st.hw.restore_gpu_power_limit_w(gw);
+        }
+        // Restore boot platform_profile when guard releases and user hasn't pinned a profile
+        // (unless manual fans require staying off `performance` on non-G-Mode x17 R2).
+        let any_manual = st
+            .cfg
+            .data
+            .fans
+            .values()
+            .any(|f| matches!(f.mode, FanMode::Boost | FanMode::Rpm | FanMode::Max));
+        if !any_manual
+            && st.cfg.data.power.profile.is_none()
+            && let Some(ref prof) = st.defaults.profile.clone()
+        {
+            let _ = st.hw.set_profile_bg(prof);
         }
     }
 
@@ -2230,7 +2244,7 @@ impl ControlEngine {
         let all_max_fans = !st.cfg.data.fans.is_empty()
             && st.cfg.data.fans.values().all(|f| f.mode == FanMode::Max);
         let defer_perf_for_ec_fans = (any_manual_fan && (!st.hw.gmode_ready() || !all_max_fans))
-            || (!st.hw.gmode_ready() && st.guard_fan_floor > 0);
+            || (st.guard_fan_floor > 0 && !st.guard_gmode);
 
         if !st.gmode_engaged
             && let Some(ref prof) = p.profile
@@ -2257,7 +2271,11 @@ impl ControlEngine {
             } else if st.managed_pl1 {
                 if let Some(d) = st.defaults.cpu_pl1_w {
                     let eff = if anti_spike_cap { d.min(55) } else { d };
-                    let _ = st.hw.set_cpu_pl_watts(0, eff);
+                    let _ = st.hw.set_cpu_pl_msr_watts(0, eff);
+                }
+                if let Some(d) = st.defaults.cpu_mmio_pl1_w {
+                    let eff = if anti_spike_cap { d.min(55) } else { d };
+                    let _ = st.hw.set_cpu_pl_mmio_watts(0, eff);
                 }
                 st.managed_pl1 = false;
             }
@@ -2271,7 +2289,11 @@ impl ControlEngine {
             } else if st.managed_pl2 {
                 if let Some(d) = st.defaults.cpu_pl2_w {
                     let eff = if anti_spike_cap { d.min(75) } else { d };
-                    let _ = st.hw.set_cpu_pl_watts(1, eff);
+                    let _ = st.hw.set_cpu_pl_msr_watts(1, eff);
+                }
+                if let Some(d) = st.defaults.cpu_mmio_pl2_w {
+                    let eff = if anti_spike_cap { d.min(75) } else { d };
+                    let _ = st.hw.set_cpu_pl_mmio_watts(1, eff);
                 }
                 st.managed_pl2 = false;
             }
@@ -2352,7 +2374,7 @@ impl ControlEngine {
                 if st.hw.probe_gpu_writable()
                     && let Some(d) = st.defaults.gpu_default_w
                 {
-                    let _ = st.hw.set_gpu_power_limit_w(d);
+                    let _ = st.hw.restore_gpu_power_limit_w(d);
                 }
                 st.managed_gpu = false;
             }
@@ -2394,14 +2416,16 @@ impl ControlEngine {
             .into_iter()
             .map(|f| {
                 let cfg = st.cfg.data.fan_cfg(f.index);
+                let sane_ceiling = f.hw_max_rpm.saturating_mul(3).clamp(6000, 10000);
                 let learned = st
                     .cfg
                     .data
                     .learned_max_rpm
                     .get(&f.index)
                     .copied()
-                    .unwrap_or(0);
-                let observed_max_rpm = f.hw_max_rpm.max(learned).max(f.rpm);
+                    .unwrap_or(0)
+                    .min(sane_ceiling);
+                let observed_max_rpm = f.hw_max_rpm.max(learned).max(f.rpm.min(sane_ceiling));
                 let rpm_st = st.rpm.state(f.index);
                 let target_boost_raw = match cfg.mode {
                     FanMode::Auto => 0,

@@ -1140,6 +1140,94 @@ fn stalled_fan_zero_rpm_raises_daemon_fault_and_caps_bogus_peaks() {
 }
 
 #[test]
+fn uncap_then_stock_restores_independent_msr_and_mmio_limits() {
+    let fx = TempFixture::new("msr_mmio_distinct");
+    // Simulate real x17 R2 stock: 195W MSR, 165W MMIO
+    fx.write_rel("powercap/intel-rapl:0/constraint_0_power_limit_uw", "195000000");
+    fx.write_rel("powercap/intel-rapl:0/constraint_1_power_limit_uw", "195000000");
+    fx.write_rel("powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "165000000");
+    fx.write_rel("powercap/intel-rapl-mmio:0/constraint_1_power_limit_uw", "165000000");
+
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+    assert!(eng.handle_request(Request::UncapMaxWatts).ok);
+    assert_eq!(
+        fx.read("powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw"),
+        "195000000"
+    );
+
+    // Restore Stock MUST return MSR to 195W and MMIO to 165W (NOT 195W)!
+    let stock = eng.handle_request(Request::ResetPowerStock);
+    assert!(stock.ok);
+    assert_eq!(
+        fx.read("powercap/intel-rapl:0/constraint_0_power_limit_uw"),
+        "195000000"
+    );
+    assert_eq!(
+        fx.read("powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw"),
+        "165000000"
+    );
+    assert_eq!(
+        fx.read("powercap/intel-rapl-mmio:0/constraint_1_power_limit_uw"),
+        "165000000"
+    );
+}
+
+#[test]
+fn min_perf_pct_50_still_clamps_max_perf_to_50() {
+    let fx = TempFixture::new("min_perf_50");
+    fx.write_rel("cpu/intel_pstate/min_perf_pct", "50");
+    fx.write_rel("cpu/intel_pstate/max_perf_pct", "100");
+    fx.write_rel("hwmon/hwmon10/temp1_input", "78000");
+
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+    let snap = eng.handle_request(Request::SetTempCap {
+        max_temp_c: Some(65),
+    });
+    assert!(snap.ok);
+    // Tier 4 requests 45%, kernel floor min_perf_pct=50 -> MUST clamp 100% -> 50% (NOT skip)!
+    assert_eq!(fx.read("cpu/intel_pstate/max_perf_pct"), "50");
+}
+
+#[test]
+fn lock_file_is_mode_0600_and_mutation_rate_limit_is_global() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = TempFixture::new("lock_mode_and_global_rl");
+    let server = Arc::new(SocketServer::bind(&fx.socket_path, None).unwrap());
+    let lock_path = PathBuf::from(format!("{}.lock", fx.socket_path.display()));
+    let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "lock file must be 0600, got {:o}", mode);
+
+    let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
+    let srv_run = Arc::clone(&server);
+    let eng_run = Arc::clone(&eng);
+    let srv_thread = thread::spawn(move || srv_run.run(eng_run).unwrap());
+
+    // Spam 30 mutating requests across 30 separate connections -> MUST hit global rate limit!
+    let mut rejected = 0usize;
+    for _ in 0..30 {
+        let mut s = UnixStream::connect(&fx.socket_path).unwrap();
+        s.write_all(b"{\"cmd\":\"set_fan\",\"fan\":1,\"mode\":\"auto\"}\n")
+            .unwrap();
+        s.flush().unwrap();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        if line.contains("rate limit exceeded") {
+            rejected += 1;
+        }
+    }
+    assert!(rejected >= 3, "expected global mutation limiter to reject reconnect spam, got {rejected}");
+
+    eng.stop();
+    let byte: u8 = 1;
+    // SAFETY: valid non-blocking wake fd owned by `server`.
+    unsafe {
+        let _ = libc::write(server.wake_fd(), &byte as *const u8 as *const libc::c_void, 1);
+    }
+    srv_thread.join().unwrap();
+}
+
+#[test]
 fn defaults_persist_across_daemon_restart_same_boot() {
     let fx = TempFixture::new("boot_defaults_persist");
     fs::create_dir_all(fx.root.join("proc/sys/kernel/random")).unwrap();

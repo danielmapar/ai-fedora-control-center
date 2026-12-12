@@ -595,7 +595,7 @@ impl Hardware {
             }
         }
 
-        if self.roots.enable_nvml && self.nvml.is_none() {
+        if self.roots.enable_nvml && self.nvml.is_none() && !self.is_gpu_pci_suspended() {
             self.nvml = NvmlClient::open();
         }
     }
@@ -1183,18 +1183,19 @@ impl Hardware {
     }
 
     /// Set `intel_pstate/max_perf_pct` (floor `MIN_SAFE_MAX_PERF_PCT`) and return the
-    /// actual read-back percentage. Skips guaranteed no-op writes when OS `min_perf_pct`
-    /// pins the floor above `target` (e.g., tuned `throughput-performance` sets `min_perf_pct=100`).
+    /// actual read-back percentage. Clamps target up to OS `min_perf_pct` (e.g., tuned
+    /// `throughput-performance` sets `min_perf_pct=100`, where writing 100 is skipped as no-op,
+    /// while `min_perf_pct=50` still clamps 100% down to 50%).
     pub fn set_max_perf_pct(&self, pct: u8) -> Result<u8, String> {
         let p = self.roots.cpu_base.join("intel_pstate/max_perf_pct");
         if !p.exists() {
             return Err("intel_pstate/max_perf_pct not available".into());
         }
-        let target = pct.clamp(MIN_SAFE_MAX_PERF_PCT, 100);
+        let mut target = pct.clamp(MIN_SAFE_MAX_PERF_PCT, 100);
         if let Some(min_p) = self.get_min_perf_pct()
             && min_p > target
         {
-            return Ok(self.get_max_perf_pct().unwrap_or(min_p).max(min_p));
+            target = min_p;
         }
         write_sysfs_if_changed(&p, &target.to_string(), self.dry_run)?;
         Ok(self.get_max_perf_pct().unwrap_or(target))
@@ -1347,6 +1348,17 @@ impl Hardware {
     /// If hardware ignores or rejects the write (common under NVIDIA Dynamic Boost), caches
     /// `gpu_writable = Some(false)` so the control loop NEVER retries in a tight storm.
     pub fn set_gpu_power_limit_w(&mut self, watts: u32) -> Result<u32, String> {
+        self.set_gpu_power_limit_w_inner(watts, true)
+    }
+
+    /// Restore GPU power limit during guard release / shutdown: bypasses the 5s write cooldown
+    /// so quick guard release NEVER leaves the GPU stranded at 80W, while still honoring
+    /// firmware lock (`gpu_writable == Some(false)`) and failure backoff.
+    pub fn restore_gpu_power_limit_w(&mut self, watts: u32) -> Result<u32, String> {
+        self.set_gpu_power_limit_w_inner(watts, false)
+    }
+
+    fn set_gpu_power_limit_w_inner(&mut self, watts: u32, enforce_cooldown: bool) -> Result<u32, String> {
         if self.gpu_writable == Some(false) {
             return Err("GPU power limit is locked by laptop firmware / Dynamic Boost".into());
         }
@@ -1354,11 +1366,15 @@ impl Hardware {
         if self.gpu_backoff_until.is_some_and(|until| now < until) {
             return Err("GPU power limit write in failure backoff".into());
         }
-        if self
-            .last_gpu_write_at
-            .is_some_and(|t| now.duration_since(t) < GPU_WRITE_COOLDOWN)
+        if enforce_cooldown
+            && self
+                .last_gpu_write_at
+                .is_some_and(|t| now.duration_since(t) < GPU_WRITE_COOLDOWN)
         {
             return Err("GPU power limit write rate-limited".into());
+        }
+        if self.roots.enable_nvml && self.nvml.is_none() && !self.is_gpu_pci_suspended() {
+            self.nvml = NvmlClient::open();
         }
         let Some(client) = &self.nvml else {
             self.gpu_writable = Some(false);
@@ -1591,8 +1607,23 @@ impl Hardware {
     }
 
     /// Restore CPU RAPL (MSR + MMIO independently), P-State max, turbo, governor, EPP,
-    /// platform profile, and EC auto fans from captured boot defaults.
+    /// GPU power limit (if writable), platform profile, and EC auto fans from captured boot defaults.
     pub fn restore_hardware_defaults(&mut self, defaults: &HardwareDefaults) {
+        // Ensure `cpu_pl_max_w` is at least as high as boot-captured defaults so a crash restore
+        // without `proc_thermal` limits is never truncated to a clamped current reading.
+        for w in [
+            defaults.cpu_pl1_w,
+            defaults.cpu_pl2_w,
+            defaults.cpu_mmio_pl1_w,
+            defaults.cpu_mmio_pl2_w,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if w > self.cpu_pl_max_w {
+                self.cpu_pl_max_w = w;
+            }
+        }
         if let Some(w) = defaults.cpu_pl1_w {
             let _ = self.set_cpu_pl_msr_watts(0, w);
         }
@@ -1622,6 +1653,11 @@ impl Hardware {
         if let Some(ref epp) = defaults.cpu_epp {
             let _ = self.set_epp(epp);
         }
+        if self.gpu_writable == Some(true)
+            && let Some(gw) = defaults.gpu_default_w
+        {
+            let _ = self.restore_gpu_power_limit_w(gw);
+        }
         if let Some(ref prof) = defaults.profile {
             let _ = self.set_profile(prof);
         }
@@ -1636,11 +1672,24 @@ impl Hardware {
         mut roots: SysfsRoots,
         dry_run: bool,
     ) -> Result<bool, String> {
-        roots.enable_nvml = false;
-        let mut hw = Self::new(roots, dry_run);
+        let mut hw = Self::new(
+            {
+                roots.enable_nvml = false;
+                roots.clone()
+            },
+            dry_run,
+        );
         let Some((defaults, _)) = hw.load_existing_boot_defaults() else {
             return Ok(false);
         };
+        // Only open NVML during crash restore if boot defaults recorded a GPU limit AND the GPU is awake.
+        if defaults.gpu_default_w.is_some() && !hw.is_gpu_pci_suspended() {
+            hw.roots.enable_nvml = true;
+            hw.nvml = NvmlClient::open();
+            if hw.probe_gpu_writable() {
+                let _ = hw.restore_gpu_power_limit_w(defaults.gpu_default_w.unwrap_or(125));
+            }
+        }
         hw.restore_hardware_defaults(&defaults);
         Ok(true)
     }
@@ -1667,7 +1716,13 @@ impl Hardware {
         let gpu_limit_writable = if check_gpu_write {
             self.probe_gpu_writable()
         } else {
-            self.gpu_writable.unwrap_or(false)
+            match self.gpu_writable {
+                Some(w) => w,
+                None => gpu_snap.is_some_and(|g| {
+                    g.limit_w.is_some()
+                        && g.min_w.zip(g.max_w).is_some_and(|(lo, hi)| hi > lo)
+                }),
+            }
         };
 
         let effective_pl1 = match (msr1, mmio1) {

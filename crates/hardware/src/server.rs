@@ -12,19 +12,47 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_CLIENTS: usize = 64;
 const MAX_SUBSCRIBERS: usize = 16;
 const MAX_LINE_BYTES: usize = 64 * 1024;
-const MUTATION_BURST: f64 = 12.0;
-const MUTATION_REFILL_PER_SEC: f64 = 4.0;
+const GLOBAL_MUTATION_BURST: f64 = 24.0;
+const GLOBAL_MUTATION_REFILL_PER_SEC: f64 = 8.0;
+
+struct MutationLimiter {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl MutationLimiter {
+    fn new() -> Self {
+        Self {
+            tokens: GLOBAL_MUTATION_BURST,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * GLOBAL_MUTATION_REFILL_PER_SEC)
+            .min(GLOBAL_MUTATION_BURST);
+        self.last_refill = now;
+        if self.tokens < 1.0 {
+            false
+        } else {
+            self.tokens -= 1.0;
+            true
+        }
+    }
+}
 
 pub struct SocketServer {
     socket_path: PathBuf,
@@ -33,6 +61,7 @@ pub struct SocketServer {
     wake_read: RawFd,
     wake_write: RawFd,
     active_clients: Arc<AtomicUsize>,
+    mutation_limiter: Arc<Mutex<MutationLimiter>>,
 }
 
 impl SocketServer {
@@ -45,16 +74,18 @@ impl SocketServer {
                 .map_err(|e| format!("create socket dir {} failed: {e}", parent.display()))?;
         }
 
-        // Hold an exclusive non-blocking advisory lock before unlinking any stale socket
-        // so a second daemon instance can NEVER hijack an active socket path.
+        // Hold an exclusive non-blocking advisory lock (mode 0600, root-only!) before unlinking
+        // any stale socket so non-root users can neither flock-DoS nor hijack the socket path.
         let lock_path = PathBuf::from(format!("{}.lock", socket_path.display()));
         let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&lock_path)
             .map_err(|e| format!("open lock {} failed: {e}", lock_path.display()))?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
         // SAFETY: `lock_file` is an open file descriptor owned by this process.
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -91,6 +122,7 @@ impl SocketServer {
             wake_read: fds[0],
             wake_write: fds[1],
             active_clients: Arc::new(AtomicUsize::new(0)),
+            mutation_limiter: Arc::new(Mutex::new(MutationLimiter::new())),
         })
     }
 
@@ -146,6 +178,7 @@ impl SocketServer {
                             }
                             let eng = Arc::clone(&engine);
                             let counter = Arc::clone(&self.active_clients);
+                            let limiter = Arc::clone(&self.mutation_limiter);
                             if thread::Builder::new()
                                 .name("ac-client".into())
                                 .spawn(move || {
@@ -156,7 +189,7 @@ impl SocketServer {
                                         }
                                     }
                                     let _cg = ClientGuard(counter);
-                                    handle_client(stream, eng);
+                                    handle_client(stream, eng, limiter);
                                 })
                                 .is_err()
                             {
@@ -228,7 +261,11 @@ fn write_json_line_buf<T: serde::Serialize>(
     write_raw_line(stream, buf)
 }
 
-fn handle_client(mut stream: UnixStream, engine: Arc<ControlEngine>) {
+fn handle_client(
+    mut stream: UnixStream,
+    engine: Arc<ControlEngine>,
+    limiter: Arc<Mutex<MutationLimiter>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -238,8 +275,6 @@ fn handle_client(mut stream: UnixStream, engine: Arc<ControlEngine>) {
     let mut reader = BufReader::new(reader_stream);
     let mut line = String::with_capacity(256);
     let mut out_buf = Vec::with_capacity(4096);
-    let mut mut_tokens: f64 = MUTATION_BURST;
-    let mut mut_last_refill = Instant::now();
 
     loop {
         line.clear();
@@ -340,11 +375,11 @@ fn handle_client(mut stream: UnixStream, engine: Arc<ControlEngine>) {
                 return;
             }
             other => {
-                let now = Instant::now();
-                let elapsed = now.duration_since(mut_last_refill).as_secs_f64();
-                mut_tokens = (mut_tokens + elapsed * MUTATION_REFILL_PER_SEC).min(MUTATION_BURST);
-                mut_last_refill = now;
-                if mut_tokens < 1.0 {
+                let allowed = {
+                    let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
+                    lim.allow()
+                };
+                if !allowed {
                     let _ = write_json_line_buf(
                         &mut stream,
                         &mut out_buf,
@@ -356,7 +391,6 @@ fn handle_client(mut stream: UnixStream, engine: Arc<ControlEngine>) {
                     );
                     continue;
                 }
-                mut_tokens -= 1.0;
                 let snap = engine.handle_request(other);
                 if !write_json_line_buf(&mut stream, &mut out_buf, &snap) {
                     return;
