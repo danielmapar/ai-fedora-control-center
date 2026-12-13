@@ -1,5 +1,5 @@
 /* AI Control Center — Tab 2 (Hardware: Cooling, Performance & AlienFX Lighting).
- * Cohesive cyan-cobalt accent (#0ea5e9 → #3b82f6) with semantic amber/coral for high-heat/max actions.
+ * Cohesive WCAG AA deep-cobalt accent (#145cc0 → #104699) with high-contrast ember-crimson (#b83c07 → #9a1f0a) for max actions.
  * Max Temp Guard classes (.ac-hw-guard-card, .ac-hw-guard-badge*) preserved identically.
  */
 
@@ -22,11 +22,16 @@
   transition-duration: 140ms;
 }
 .ac-hw-subtab:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
+.ac-hw-subtab:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 .ac-hw-subtab:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #0ea5e9;
-  background-gradient-end: #3b82f6;
+  background-gradient-start: #145cc0;
+  background-gradient-end: #104699;
+}
+.ac-hw-subtab:checked:hover {
+  background-gradient-start: #104ba3;
+  background-gradient-end: #0c397d;
 }
 
 /* ---------- compact live thermal strip ---------- */
@@ -43,9 +48,9 @@
 .ac-hw-dot-cpu { background-color: #22d3ee; }
 .ac-hw-dot-gpu { background-color: #34d399; }
 .ac-hw-dot-rgb { background-color: #a78bfa; }
-.ac-hw-metric-key { font-size: 0.78em; font-weight: 800; color: rgba(255, 255, 255, 0.58); }
+.ac-hw-metric-key { font-size: 0.78em; font-weight: 800; color: rgba(255, 255, 255, 0.66); }
 .ac-hw-metric-val { font-size: 0.94em; font-weight: 800; font-feature-settings: "tnum"; }
-.ac-hw-metric-sub { font-size: 0.79em; color: rgba(255, 255, 255, 0.62); font-feature-settings: "tnum"; }
+.ac-hw-metric-sub { font-size: 0.79em; color: rgba(255, 255, 255, 0.68); font-feature-settings: "tnum"; }
 
 /* ---------- notices & sticky error banner ---------- */
 
@@ -76,6 +81,7 @@
   background-color: rgba(255, 255, 255, 0.08);
 }
 .ac-hw-err-close:hover { background-color: rgba(255, 255, 255, 0.18); color: #ffffff; }
+.ac-hw-err-close:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 
 /* ---------- cards ---------- */
 
@@ -88,11 +94,11 @@
   border: 1px solid rgba(255, 255, 255, 0.07);
   background-color: rgba(255, 255, 255, 0.045);
 }
-.ac-hw-card-head { spacing: 6px; }
+.ac-hw-card-head { spacing: 8px; }
 .ac-hw-card-title { font-size: 0.88em; font-weight: 800; }
 .ac-hw-card-sub {
   font-size: 0.79em;
-  color: rgba(255, 255, 255, 0.60);
+  color: rgba(255, 255, 255, 0.68);
   font-feature-settings: "tnum";
 }
 
@@ -108,7 +114,7 @@
 }
 .ac-hw-fan-meta {
   font-size: 0.78em;
-  color: rgba(255, 255, 255, 0.58);
+  color: rgba(255, 255, 255, 0.66);
   font-feature-settings: "tnum";
 }
 
@@ -127,15 +133,24 @@
   transition-duration: 120ms;
 }
 .ac-hw-mode-btn:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.08); }
+.ac-hw-mode-btn:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 .ac-hw-mode-btn:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #0ea5e9;
-  background-gradient-end: #3b82f6;
+  background-gradient-start: #145cc0;
+  background-gradient-end: #104699;
+}
+.ac-hw-mode-btn:checked:hover {
+  background-gradient-start: #104ba3;
+  background-gradient-end: #0c397d;
 }
 .ac-hw-mode-btn.ac-hw-mode-max:checked {
-  background-gradient-start: #f59e0b;
-  background-gradient-end: #ef4444;
+  background-gradient-start: #b83c07;
+  background-gradient-end: #9a1f0a;
+}
+.ac-hw-mode-btn.ac-hw-mode-max:checked:hover {
+  background-gradient-start: #9e3205;
+  background-gradient-end: #821808;
 }
 .ac-hw-mode-btn.ac-hw-mode-auto:checked {
   background-gradient-direction: none;
@@ -155,9 +170,12 @@
 }
 .ac-hw-step-btn:hover { background-color: rgba(255, 255, 255, 0.18); }
 .ac-hw-step-btn:active { background-color: rgba(255, 255, 255, 0.26); }
+.ac-hw-step-btn:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 .ac-hw-step-btn:insensitive { opacity: 0.38; }
 
 .ac-hw-bar { height: 20px; border-radius: 10px; }
+.ac-hw-bar:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
+.ac-hw-bar:insensitive { opacity: 0.45; }
 .ac-hw-bar-slim { height: 7px; border-radius: 4px; }
 
 .ac-hw-target-row { spacing: 6px; }
@@ -183,15 +201,21 @@
   font-weight: 800;
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #0ea5e9;
-  background-gradient-end: #3b82f6;
+  background-gradient-start: #145cc0;
+  background-gradient-end: #104699;
   transition-duration: 120ms;
 }
-.ac-hw-apply-btn:hover { background-gradient-start: #22d3ee; background-gradient-end: #5290ff; }
+.ac-hw-apply-btn:hover { background-gradient-start: #104ba3; background-gradient-end: #0c397d; }
+.ac-hw-apply-btn:active { background-gradient-start: #0d3f8c; background-gradient-end: #092f6b; }
+.ac-hw-apply-btn:focus { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.70); }
 .ac-hw-apply-btn:insensitive { opacity: 0.4; }
 .ac-hw-apply-btn.ac-hw-apply-done {
-  background-gradient-start: #10b981;
-  background-gradient-end: #059669;
+  background-gradient-start: #047857;
+  background-gradient-end: #065f46;
+}
+.ac-hw-apply-btn.ac-hw-apply-done:hover {
+  background-gradient-start: #065f46;
+  background-gradient-end: #064e3b;
 }
 
 .ac-hw-feedback {
@@ -246,37 +270,48 @@
   background-color: rgba(255, 255, 255, 0.10);
   transition-duration: 120ms;
 }
-.ac-hw-btn:hover { background-color: rgba(255, 255, 255, 0.17); }
-.ac-hw-btn:active { background-color: rgba(255, 255, 255, 0.24); }
+.ac-hw-btn:hover { background-color: rgba(255, 255, 255, 0.16); }
+.ac-hw-btn:active { background-color: rgba(255, 255, 255, 0.20); }
+.ac-hw-btn:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 .ac-hw-btn:insensitive { opacity: 0.4; }
 
 .ac-hw-btn-fire {
   background-gradient-direction: horizontal;
-  background-gradient-start: #f59e0b;
-  background-gradient-end: #ef4444;
+  background-gradient-start: #b83c07;
+  background-gradient-end: #9a1f0a;
 }
-.ac-hw-btn-fire:hover { background-gradient-start: #fbbf24; background-gradient-end: #f87171; }
+.ac-hw-btn-fire:hover { background-gradient-start: #9e3205; background-gradient-end: #821808; }
+.ac-hw-btn-fire:active { background-gradient-start: #872904; background-gradient-end: #6e1306; }
 
 .ac-hw-chip {
   padding: 6px 8px;
   border-radius: 8px;
   font-size: 0.78em;
   font-weight: 700;
-  color: rgba(255, 255, 255, 0.76);
+  color: rgba(255, 255, 255, 0.78);
   background-color: rgba(255, 255, 255, 0.08);
   font-feature-settings: "tnum";
   transition-duration: 110ms;
 }
 .ac-hw-chip:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.16); }
+.ac-hw-chip:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 .ac-hw-chip:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #f59e0b;
-  background-gradient-end: #ef4444;
+  background-gradient-start: #b83c07;
+  background-gradient-end: #9a1f0a;
+}
+.ac-hw-chip:checked:hover {
+  background-gradient-start: #9e3205;
+  background-gradient-end: #821808;
 }
 .ac-hw-chip.ac-hw-chip-cyan:checked {
-  background-gradient-start: #0ea5e9;
-  background-gradient-end: #3b82f6;
+  background-gradient-start: #145cc0;
+  background-gradient-end: #104699;
+}
+.ac-hw-chip.ac-hw-chip-cyan:checked:hover {
+  background-gradient-start: #104ba3;
+  background-gradient-end: #0c397d;
 }
 .ac-hw-chip.ac-hw-chip-muted:checked {
   background-gradient-direction: none;
@@ -334,11 +369,13 @@
   border: 1px solid rgba(255, 255, 255, 0.07);
 }
 .ac-hw-swatch:hover { background-color: rgba(255, 255, 255, 0.15); color: #ffffff; }
+.ac-hw-swatch:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.48); }
 .ac-hw-swatch:checked {
   border: 1px solid rgba(34, 211, 238, 0.75);
   background-color: rgba(34, 211, 238, 0.16);
   color: #ffffff;
 }
+.ac-hw-swatch:insensitive { opacity: 0.4; }
 .ac-hw-swatch-inner { spacing: 5px; }
 .ac-hw-swatch-dot {
   width: 10px;

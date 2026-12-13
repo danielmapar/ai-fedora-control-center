@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>One ultra-fast, pure-Rust GNOME Shell 50/51 command center for Fedora Workstation.</strong><br/>
-  Keep every OS package, driver, AI tool, and Workspace GitHub repo up to date &middot; control all 4 fans, uncapped CPU/GPU watts &amp; AlienFX RGB lights &middot; reclaim NVMe space and tune Linux kernel latency in one click.
+  Keep every OS package, driver, AI tool, and Workspace GitHub repo up to date &middot; control all 4 fans, boot-safe Thermal Guard, CPU/GPU watts &amp; AlienFX RGB lights &middot; reclaim NVMe space and tune Linux kernel latency in one click.
 </p>
 
 <p align="center">
@@ -25,9 +25,9 @@ Built as the visual sibling to **AI Tracker** (`ai-tracker-fedora-linux`), **AI 
 
 | Tab | What It Controls | Highlights |
 | :--- | :--- | :--- |
-| **1. Updates** | Fedora DNF5, kernel, NVIDIA `akmods`, DisplayLink/EVDI, LVFS firmware, Flatpak, GNOME extensions, Rust/Verus/Kani/Node/`uv`/Android/Cloud CLIs, AI CLIs & IDEs, **all `Desktop/Workspace` GitHub repos**, and **3-root Agent Skills** | Progressive NDJSON streaming (`8.4 ms` TTFF), batched GraphQL GitHub checks, zero SSH `MaxStartups` stalls, safe Ghostty/Ptyxis terminal handoff |
-| **2. Hardware** | **4 independent Alienware x17 R2 fans**, **uncapped CPU/GPU watts & thermals**, and **AlienFX RGB keyboard + chassis lighting** | Per-fan `Auto \| Boost \| RPM \| MAX` drag bars with live RPM needles, dual MSR + MMIO Intel RAPL (up to 195 W), RTX 3080 Ti NVML (up to 175 W), native Rust HID RGB (`APIv4` + `APIv5`), zero `nvidia-smi` forks |
-| **3. Optimize** | **3-tier NVMe & app trash reclamation** + **live passwordless OS speed & responsiveness tuning** | Cairo Btrfs ring, `/boot` & RAM/ZRAM bars, live Linux PSI stall pressure, reversible low-latency VM & NVMe `none` tuning, one-click `Boost + TRIM`, 10-gate `SafeCleaner` with 2-step arm-to-confirm protection |
+| **1. Updates** | Fedora DNF5, kernel, NVIDIA `akmods`, DisplayLink/EVDI, LVFS firmware, Flatpak, GNOME extensions, Rust/Verus/Kani/Node/`uv`/Android/Cloud CLIs, AI CLIs & IDEs, **all `Desktop/Workspace` GitHub repos**, and **3-root Agent Skills** | Calm 4-category click-to-expand view, progressive NDJSON streaming (`8.4 ms` TTFF), truthful skipped/deferred/behind reporting, single Reboot banner, stale-cache preservation, safe `/usr/bin/bash` terminal handoff |
+| **2. Hardware** | **Boot-safe 60°C–80°C Max Temp Guard**, **4 independent Alienware x17 R2 fans**, **CPU/GPU power limits & thermals**, and **AlienFX RGB keyboard + chassis lighting** | Direct async Unix socket IPC (`AI_CONTROL_SOCK`), stage-captured keyboard-accessible Cairo sliders, independently confirmed CPU/GPU power telemetry, 2-step confirmed **Max Power** override, native Rust HID RGB (`APIv4` + `APIv5`) |
+| **3. Optimize** | **3-tier NVMe & app trash reclamation** + **live passwordless OS speed & responsiveness tuning** | Cairo Btrfs ring, `/boot` & RAM/ZRAM bars, live Linux PSI stall pressure, reversible **Low-Latency Mode** + **Quick Boost**, collapsible **Kernel & Maintenance** drawer, persistent inline Confirm/Cancel cleanup with full scope & GiB disclosure |
 
 ---
 
@@ -35,32 +35,32 @@ Built as the visual sibling to **AI Tracker** (`ai-tracker-fedora-linux`), **AI 
 
 ### Tab 1 &middot; Updates, Workspace GitHub Sync & Agent Skills
 
-Switch seamlessly between **System & Apps** (OS packages, kernel, drivers, desktop apps, toolchains) and **Workspace & AI** (every repository under `~/Desktop/Workspace` and `~/Desktop/Workspace/sigtunnel` synced with GitHub `origin`, plus 3-root Claude/Codex/Gemini Agent Skills parity).
+One unified 4-category overview (**System & Drivers**, **Apps & Runtimes**, **Git Repositories**, **AI Tools & Skills**) with inline click-to-expand details, overflow indicators, and a collapsed **More Actions** drawer for repo/skill sync or user-only updates. Plain **Update All** always passes `--cleanup none` so updates never trigger unexpected storage deletion.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/tab-updates-system.png" alt="Updates — System & Apps (Healthy)" />
-      <p align="center"><sub><strong>System &amp; Apps:</strong> All 32 software targets verified current with live telemetry ribbon</sub></p>
+      <img src="docs/images/tab-updates-system.png" alt="Updates — 4-Category Healthy Overview" />
+      <p align="center"><sub><strong>Healthy Overview:</strong> All 4 update families verified current with zero visual clutter</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/tab-updates-workspace.png" alt="Updates — Workspace GitHub Repos & Agent Skills" />
-      <p align="center"><sub><strong>Workspace &amp; AI:</strong> Dynamic GitHub remote sync &amp; 3-root Agent Skills alignment</sub></p>
+      <img src="docs/images/tab-updates-available.png" alt="Updates — Available Updates & Accurate Repo Behind Counts" />
+      <p align="center"><sub><strong>Updates Ready:</strong> Exact package &amp; Git repository behind counts with prominent <strong>Update All</strong></sub></p>
     </td>
   </tr>
 </table>
 
 ---
 
-### Tab 2 &middot; Bare-Metal Hardware Control (Fans &middot; Power &middot; AlienFX RGB)
+### Tab 2 &middot; Bare-Metal Hardware Control (Cooling &middot; Performance &middot; Lighting)
 
 <p align="center">
-  <img src="docs/images/hardware-showcase.png" alt="Hardware Control — 4 Independent Fans, Uncapped 195W/175W Power, and AlienFX RGB Lights" width="100%" />
+  <img src="docs/images/hardware-showcase.png" alt="Hardware Control — Boot-Safe 60–80°C Cooling, Confirmed Performance Limits, and AlienFX RGB Lighting" width="100%" />
 </p>
 
-- **4 Independent Fans (`Fans`):** Individual per-fan control over `CPU Fan 1`, `GPU Fan 2`, `CPU Fan 3`, and `GPU Fan 4` via `alienware_wmi` (`fanN_boost` 0–255). Drag or scroll any Cairo bar for direct boost or closed-loop RPM targeting, with live actual-RPM overlay needles and auto-learned physical peak RPM (up to ~7,600 RPM). Zero forced fan grouping or vendor auto-balancers.
-- **Uncapped Power & Thermals (`Power`):** One-click **Unleash Max Watts** unlocks dual Intel MSR + MMIO RAPL limits (`intel-rapl:0` + `intel-rapl-mmio:0` up to 195 W), NVIDIA RTX 3080 Ti NVML power cap (up to 175 W), ACPI `platform_profile`, `intel_pstate` Governor/EPP/Turbo/HWP Dynamic Boost, and `proc_thermal` TCC throttle ceiling (85–100 °C). Instant **Reset Stock** reverts every override cleanly.
-- **AlienFX RGB Lighting (`Lights`):** Native pure-Rust Linux HID control over both the Darfon per-key RGB keyboard (`VID 0x0d62:0xcabc`, `HIDIOCSFEATURE` APIv5) and the Alienware AW-ELC chassis/Tron controller (`VID 0x187c:0x0550`, APIv4). Includes 8 color presets, smooth brightness drag bar, independent `Keyboard | Chassis | Power Btn` zone toggles, 6 firmware animations (`Static`, `Breathe`, `Wave`, `Pulse`, `Rider`, `Laser`) + speed, and one-click **Stealth Off**.
+- **Cooling (`Max Temp Guard` + `Individual Fans`):** Boot-safe **60°C–80°C** Max Temp Guard presets (disarms automatically on reboot, ≥30 W PL1 / ≥45% P-State non-starvation floors, 90 s boot grace, 120 s watchdog, three safe-mode escape hatches) plus quick **All Auto / All MAX** and a collapsible **Individual Fans** drawer for per-fan `Auto | Boost | RPM | MAX` stage-captured sliders with keyboard arrow/PageUp/PageDown support and consistent comma-formatted RPM readouts.
+- **Performance (`Power Mode` + `Full Power Override`):** ACPI `platform_profile` presets, telemetry-confirmed CPU & GPU power limits (never claiming unconfirmed GPU wattage when locked or asleep), 2-step persistent **Max Power → Confirm Max Power** inline confirmation (also used by the desktop action so armed Thermal Guards are never silently cleared), instant **Restore Stock**, and a collapsible **Advanced Power Tuning** drawer (`PL1`/`PL2`/`GPU` watts, Governor, EPP, Turbo, Dynamic Boost, TCC ceiling, and board sensors).
+- **Lighting (`AlienFX RGB`):** Native pure-Rust Linux HID control over both the Darfon per-key RGB keyboard (`VID 0x0d62:0xcabc`, `HIDIOCSFEATURE` APIv5) and Alienware AW-ELC chassis controller (`VID 0x187c:0x0550`, APIv4). Includes an equal-width 4×2 color preset grid, keyboard-accessible brightness slider, header availability status (`No AlienFX HID` surfaced immediately when absent), and a collapsible **Effects & Zones** drawer (`Keyboard | Chassis | Power Btn`, 6 firmware animations, speed, and Stealth Off).
 
 ---
 
@@ -69,18 +69,18 @@ Switch seamlessly between **System & Apps** (OS packages, kernel, drivers, deskt
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/tab-optimize-speed.png" alt="Optimize — NVMe Ring, RAM/ZRAM, PSI & Speed Tuning" />
-      <p align="center"><sub><strong>Live Telemetry &amp; Speed Tuning:</strong> Btrfs NVMe ring, <code>/boot</code>, RAM/ZRAM ratio, Linux PSI pressure &amp; passwordless VM/NVMe tuning</sub></p>
+      <img src="docs/images/tab-optimize-speed.png" alt="Optimize — NVMe Ring, Low-Latency Mode & Storage Cleanup" />
+      <p align="center"><sub><strong>Storage &amp; Speed Tuning:</strong> Btrfs NVMe ring, <code>/boot</code> &amp; RAM bars, <strong>Low-Latency Mode</strong>, and unclipped cleanup breakdown</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/tab-optimize-armed.png" alt="Optimize — 2-Step Arm-to-Confirm Deep Cleanup" />
-      <p align="center"><sub><strong>Safe 2-Step Cleanup:</strong> 4-second arm-to-confirm guard protects Deep &amp; Aggressive reclamation while VMs, dirty repos, and hooks stay untouched</sub></p>
+      <img src="docs/images/tab-optimize-confirm.png" alt="Optimize — Persistent Inline Deep Clean Confirmation" />
+      <p align="center"><sub><strong>Persistent Confirm/Cancel Cleanup:</strong> Inline confirmation discloses the full 5-task Deep Clean scope &amp; combined GiB estimate and scrolls cleanly into view</sub></p>
     </td>
   </tr>
 </table>
 
-- **Passwordless Kernel Speed Tuning (`ai-controld`):** One-click **Optimize Speed** applies reversible low-latency desktop VM sysctls (`swappiness=10`, `vfs_cache_pressure=50`, `dirty_background_bytes=64 MiB`, `dirty_bytes=256 MiB`, `compaction_proactiveness=0`, `THP=madvise`) and sets NVMe I/O schedulers to `none`. **Boost + TRIM** additionally flushes dirty pages, drops clean page cache, vacuums systemd journals to ≤500 MiB, and runs `fstrim -av`. **Stock** restores exact boot-captured defaults.
-- **3-Tier Safe NVMe & App Trash Cleaner (`ai-control-updater`):** Reclaims lossless browser/Electron/Mesa/NVIDIA shader caches, Trash, `/var/tmp` ephemeral scratch, DNF5 & Flatpak unused runtimes, Podman dangling layers/volumes, superseded tool versions (always keeping active + rollback), merged Git worktrees (verified by a 5-gate Git safety matrix), and stale build artifacts — protected by 10 hard safety gates (`#![forbid(unsafe_code)]`, symlink-escape checks, open-FD checks, protected VM & dirty-repo allowlists).
+- **Passwordless Kernel Speed Tuning (`ai-controld`):** **Enable Speed Tuning** applies reversible low-latency desktop VM sysctls (`swappiness=10`, `vfs_cache_pressure=50`, `dirty_background_bytes=64 MiB`, `dirty_bytes=256 MiB`, `compaction_proactiveness=0`, `THP=madvise`) and sets NVMe I/O schedulers to `none`. **Quick Boost** additionally flushes dirty pages, drops clean page cache, and runs `fstrim -av` — strictly non-destructive and reversible (systemd journal vacuuming lives exclusively inside confirmed Storage Cleanup). **Restore Defaults** restores exact boot-captured defaults.
+- **3-Tier Safe NVMe & App Trash Cleaner (`ai-control-updater`):** Reclaims browser/Electron/Mesa/NVIDIA shader caches, Trash, `/var/tmp` ephemeral scratch, DNF5 & Flatpak unused runtimes, systemd journal (`≤500M/14d`), aged core dumps (`≥7d`), Podman dangling layers/volumes, superseded tool versions (always keeping active + rollback), merged Git worktrees, stale build artifacts, and conditional root Btrfs balance. **Safe Clean**, **Deep Clean**, and **Aggressive Clean** each require explicit persistent inline confirmation disclosing every included destructive category with distinct per-tier estimates: Safe/Deep Clean show the combined scanned GiB estimate (`Frees ~X total`), while **Aggressive Clean** includes every category already scanned for that tier (such as any-age unused Podman images when Podman scanning succeeded) in its lower-bound figure (`At least ~X (+ unscanned: ...)`) and dynamically lists remaining unscanned categories (e.g. `Downloads >30d`, `old kernels`, `migration scratch`, plus any unavailable scanner).
 
 ---
 
@@ -88,27 +88,28 @@ Switch seamlessly between **System & Apps** (OS packages, kernel, drivers, deskt
 
 ```mermaid
 flowchart LR
-    UI["GNOME Shell 50/51 Extension\nai-control@danielmapar\n(Zero background polling)"]
-    CLI["Unified CLI & Activities App\n~/.local/bin/ai-control\nD-Bus Open / Quit"]
-    UPD["ai-control-updater (Rust)\nPure-safe #![forbid(unsafe_code)]\n37-task parallel engine + SafeCleaner"]
-    HWCLI["ai-control-hw (Rust)\nNDJSON 1 Hz stream & CLI client"]
+    UI["GNOME Shell 50/51 Extension\nai-control@danielmapar\n(Modular ES Graph · Zero Idle CPU)"]
+    CLI["Unified CLI & Activities App\n~/.local/bin/ai-control\nD-Bus Open / OpenTab / Quit"]
+    UPD["ai-control-updater (Rust)\nPure-safe #![forbid(unsafe_code)]\n37-task bounded engine + SafeCleaner"]
+    HWCLI["ai-control-hw (Rust)\nNDJSON stream & CLI client"]
     DAEMON["ai-controld (Root Rust Daemon)\n/run/ai-control/daemon.sock (0660 wheel)"]
     SYS["Hardware & Kernel\nWMI Fans · MSR+MMIO RAPL · NVML\nAlienFX HID · VM sysctls · fstrim"]
-    TERM["Ghostty / Ptyxis Terminal\nSafe fixed-argv runner (sudo prompts once)"]
+    TERM["Ghostty / Ptyxis Terminal\nHardcoded /usr/bin/bash fixed-argv runner"]
 
-    CLI -- "D-Bus Open" --> UI
+    CLI -- "D-Bus Open / OpenTab" --> UI
     CLI --> UPD
     CLI --> HWCLI
     UI -- "--check --stream (NDJSON)" --> UPD
     UI -- "Interactive updates & cleanups" --> TERM
     TERM --> UPD
-    UI -- "stream / fan / power / light / optimize" --> HWCLI
-    HWCLI -- "Allowlisted JSON-RPC" --> DAEMON
+    UI -- "Direct Unix Socket (AI_CONTROL_SOCK)" --> DAEMON
+    UI -. "Pre-send CLI fallback only" .-> HWCLI
+    HWCLI -- "Bounded JSON-RPC" --> DAEMON
     DAEMON --> SYS
 ```
 
-- **Zero Idle CPU:** When the top-bar popover is closed, **zero subprocesses or polling timers run**. At GNOME login, cached snapshots in `~/.cache/ai-control/` render the top-bar badge and instant first-open state. Opening the menu streams `ai-control-hw stream` at 1 Hz (immediately terminated on close) and runs `ai-control-updater --check --stream` only if stale (> 5 min) or on manual **Refresh**.
-- **Single-Pass Hot Reload:** `extension.js` reads `ui-current` and passes a cache-busting `?v=<buildTag>` to `ui.js`, `widgets.js`, `tab-updates.js`, `tab-hardware.js`, and `tab-optimize.js`, with unique per-load GType suffixes so `./install.sh` hot-reloads in place without logging out.
+- **Zero Idle CPU & Zero-Waste Rendering:** When the popover is closed, **zero subprocesses or polling timers run**. On 1 Hz live ticks, zero-waste DOM helpers (`setClass`/`setText`/`setVisible`/`setBtnEnabled`) skip unchanged properties, hidden hardware sub-tabs and collapsed drawers do zero work until opened, and derived updater badges are cached independently from hardware ticks.
+- **Single-Pass Modular Hot Reload & Single-Source CSS:** `extension.js` loads `ui-<tag>.js`, which dynamically imports one versioned ES module graph (`widgets.js`, `gauges.js`, `shell-chrome.js`, `model/`, `services/`, `hardware/`, `tab-*.js`) with `?v=<tag>` and zero static sibling imports. Both `install.sh` and `verify/run.sh` assemble `stylesheet.css` directly into the target directory via `verify/build-css.sh` without modifying the git checkout.
 
 ---
 
@@ -121,9 +122,8 @@ Measured on **Fedora Workstation 45** (`7.3.8-300.fc45.x86_64`, Alienware x17 R2
 | **`ai-controld` release binary** | **1.1 MiB** | Fat LTO, stripped, direct `libnvidia-ml.so.1` FFI (zero `nvidia-smi` forks), `< 10 ms` `SIGTERM` shutdown |
 | **`ai-control-hw` release binary** | **1.2 MiB** | `VmRSS 29.8 MiB` during benchmark |
 | **`ai-control-updater` release binary** | **5.4 MiB** | `#![forbid(unsafe_code)]`, fat LTO, stripped |
-| **Updater startup (`--version`)** | **1.13 ms** | **110× faster** than legacy Python (`123.92 ms`) |
+| **Updater startup (`--version`)** | **< 1 ms** | Zero Python runtime overhead |
 | **Updater UI Time-To-First-Frame** | **8.4 ms** | Instant NVMe gauges & pending chips |
-| **Full 37-task parallel audit (`--check --stream`)** | **3.35 s** | **5.7× faster** than Python (`19.04 s`), batched GraphQL GitHub checks |
 | **Kernel `sys_metrics` (`/proc` + `/sys`)** | **102 µs P50** | RAM, ZRAM, PSI, NVMe schedulers, VM sysctls (`151 µs` P99) |
 | **Full hardware + NVML + `/proc` snapshot** | **20.7–29.8 ms P50** | Bounded solely by Dell ACPI WMI/EC firmware reads |
 
@@ -139,13 +139,12 @@ cd ai-fedora-control-center
 ./install.sh
 ```
 
-This builds the entire release Cargo workspace once and installs:
-- `~/.local/bin/ai-control` (unified CLI & launcher)
+This builds the release Cargo workspace and installs:
+- `~/.local/bin/ai-control` (unified CLI & D-Bus launcher)
 - `~/.local/bin/ai-control-updater` (pure-safe Rust updater & cleaner)
 - `~/.local/bin/ai-control-hw` (hardware, lights & optimizer client)
-- `~/.local/share/gnome-shell/extensions/ai-control@danielmapar` (3-tab GNOME Shell extension, automatically disabling superseded standalone extensions so only one icon appears)
-- `~/.local/share/applications/io.github.danielmapar.AiControl.desktop` (Activities app + right-click quick actions)
-- `~/Desktop/update.py` symlink pointing to the Rust shim (skip with `--no-desktop-link`)
+- `~/.local/share/gnome-shell/extensions/ai-control@danielmapar` (modular 3-tab GNOME Shell extension + assembled `stylesheet.css`, disabling superseded standalone extensions so only one icon appears)
+- `~/.local/share/applications/io.github.danielmapar.AiControl.desktop` (Activities app + safe right-click quick actions)
 
 > **First-time install note:** GNOME Shell discovers brand-new extensions at session start — log out and back in once to load `ai-control@danielmapar`. Subsequent `./install.sh` updates hot-reload in place without logging out.
 
@@ -155,7 +154,7 @@ This builds the entire release Cargo workspace once and installs:
 sudo ./install.sh --daemon
 ```
 
-Installs `/usr/local/bin/ai-controld` and `systemd/ai-controld.service` (cleanly stopping conflicting `awccd.service`), exposing `/run/ai-control/daemon.sock` (`root:wheel 0660`) for passwordless fan, power, AlienFX RGB, and kernel speed control. Pass `--enable-gmode` to also write `/etc/modprobe.d/alienware-wmi-gmode.conf`.
+Preflights the compiled `/usr/local/bin/ai-controld` binary and unit before stopping the previous daemon (rolling back automatically if startup fails), aligns `/var/lib/ai-control` and `/run/ai-control` to `0750`, and exposes `/run/ai-control/daemon.sock` (`root:wheel 0660`) for passwordless fan, power, AlienFX RGB, and kernel speed control. Pass `--enable-gmode` on G-Series machines to also write `/etc/modprobe.d/alienware-wmi-gmode.conf`.
 
 Or run both in one command:
 ```bash
@@ -169,21 +168,24 @@ Or run both in one command:
 ```bash
 # Desktop UI
 ai-control                          # Open top-bar popover (enables extension if off)
+ai-control --open-tab hardware power-confirm  # Open Hardware Performance Max Power confirmation
 ai-control --quit                   # Disable top-bar extension cleanly
 
 # Updates, Workspace GitHub Sync & Storage Cleanup
 ai-control check                    # Read-only 37-task audit + NVMe estimate
-ai-control update                   # Full system, driver, app & repo update + safe clean
+ai-control update                   # Full system, driver, app & repo update (--cleanup none by default)
+ai-control update --cleanup safe    # Full update + explicit safe cleanup
 ai-control sync                     # Sync ALL Desktop/Workspace GitHub repos & 3-root Skills
-ai-control clean safe               # Clean app/browser/shader/DNF5/Podman/version caches
+ai-control clean safe               # Clean Trash, browser/system caches, Podman & old tool versions
 ai-control clean deep               # + merged worktrees & stale Rust/Python build dirs
 
 # Bare-Metal Hardware, Fans, Power & AlienFX RGB Lights
 ai-control status                   # Live temps, 4 fans, CPU/GPU watts, RGB & kernel metrics
+ai-control temp-cap 70              # Arm boot-safe 70°C Max Temp Guard (60–95°C; disarms on reboot)
 ai-control fan 1 boost 65           # Set CPU Fan 1 to 65% boost independently
 ai-control fan 3 rpm 4800           # Closed-loop RPM target on CPU Fan 3
 ai-control auto-all | max-all       # Release all fans to EC Auto or Physical MAX (255)
-ai-control uncap | stock            # Unleash 195W CPU + 175W GPU or restore stock defaults
+ai-control uncap | stock            # Unleash hardware max watts or restore stock defaults
 ai-control light set cyan           # Set AlienFX RGB (#hex or preset: cyan/violet/crimson/...)
 ai-control light mode breathing     # Hardware effect: static|breathing|wave|pulse|nightrider|laser
 ai-control light brightness 75      # Set RGB brightness (0–100%)
@@ -191,7 +193,7 @@ ai-control light off | on           # Instant Stealth Off or Lights On
 
 # OS & NVMe Speed Optimizer (Passwordless via ai-controld)
 ai-control optimize apply           # Low-latency VM sysctls + NVMe none + THP madvise
-ai-control optimize boost           # Apply tuning + drop clean caches + journal vacuum + fstrim
+ai-control optimize boost           # Apply tuning + drop clean caches + fstrim (non-destructive)
 ai-control optimize trim            # Run fstrim -av on mounted filesystems
 ai-control optimize reset           # Restore boot-captured kernel defaults
 ai-control bench                    # Microbenchmark live hwmon/NVML/proc latency & RSS
@@ -201,22 +203,28 @@ ai-control bench                    # Microbenchmark live hwmon/NVML/proc latenc
 
 ## Testing & Verification
 
-Every layer is verified end to end — including a real sandboxed headless **GNOME Shell 51** Wayland session (`verify/e2e.sh`) that never touches your live desktop or dconf:
+Every layer is verified end to end — including standalone GJS unit tests, CLI/desktop/SVG contract checks, Rust workspace unit/integration tests, and a real sandboxed headless **GNOME Shell 51** Wayland E2E suite (`verify/e2e.sh`) at both `1600x1200` and `1366x768` that never touches your live desktop or dconf:
 
 ```bash
-# 1. All Rust unit & integration tests (22 tests across hardware + updater crates)
+# 1. All Rust unit & integration tests across hardware + updater crates
 cargo test --workspace
 
-# 2. Unified CLI, desktop-file-validate (0 warnings) & SVG XML checks (40 checks)
+# 2. Standalone GJS extension unit tests (24 tests: truth table, thermal guard, optimize feedback, dragbar, pkexec path guard, socket post-send, updater stream, 0-churn DOM)
+gjs -m verify/unit/ac-unit.mjs
+
+# 3. Unified CLI, desktop-file-validate (0 warnings), install preflight & rollback, CSS & SVG checks (132 checks)
 bash verify/app-test.sh
 
-# 3. Compiled Rust binary security & streaming contract tests (20 checks)
+# 4. Compiled Rust binary security, BrokenPipe & streaming contract tests
 bash verify/rust-cli-test.sh
 
-# 4. Full 3-tab headless GNOME Shell 51 E2E suite (7 groups, 0 JS errors/warnings)
+# 5. Full 3-tab headless GNOME Shell 51 E2E suite (6 groups, 14 required screenshots, 0 JS errors/warnings)
 sh verify/e2e.sh
 
-# 5. Live Rust binaries streaming directly into headless GNOME Shell 51
+# 6. 1366x768 laptop viewport verification
+AC_MONITOR=1366x768 AC_OUT_DIR=verify/out-e2e-768 sh verify/e2e.sh
+
+# 7. Live Rust binaries streaming directly into headless GNOME Shell 51
 sh verify/e2e.sh --live
 ```
 

@@ -4,266 +4,49 @@ mod cleaner;
 mod ctx;
 mod model;
 mod paths;
+mod report;
 mod sys;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod vercmp;
 
 use crate::cleaner::SafeCleaner;
-use crate::ctx::RunContext;
+use crate::ctx::{InheritedPath, RunContext};
 use crate::model::{
-    CleanupTier, CliArgs, DiskSnapshot, EXIT_FATAL, EXIT_LOCKED, EXIT_OK, EXIT_PARTIAL,
-    EXIT_UPDATES_AVAILABLE, Report, SCHEMA_VERSION, SCRIPT_VERSION, Status, TaskResult, fmt_bytes,
-    fmt_signed_bytes,
+    CleanupTier, CliArgs, DiskSnapshot, EXIT_CANCELLED, EXIT_FATAL, EXIT_LOCKED, EXIT_OK,
+    EXIT_PARTIAL, EXIT_UPDATES_AVAILABLE, SCRIPT_VERSION, Status, TaskResult,
 };
 use crate::paths::{
     HostPaths, build_canonical_env, build_protected_paths, expand_tilde, parse_os_release,
 };
+use crate::report::{
+    STREAM_COALESCE_INTERVAL, StreamEmitter, build_report, collect_cancellation_recovery_lines,
+    emit_cancellation_recovery, render_summary, resolve_snapshot_path,
+};
 use crate::sys::{
-    Console, HttpClient, InstanceLock, SudoSession, enrich_btrfs_usage, hostname_string,
-    is_root, kernel_release, snapshot_disk, snapshot_disk_instant, stdin_is_tty, stdout_is_tty,
-    sync_filesystems, tmp_tag,
+    BtrfsProbe, CancelToken, ConcurrencyBudget, Console, HttpClient, InstanceLock, SudoSession,
+    hostname_string, install_cancel_watcher, is_root, kernel_release, run_bounded_pool,
+    snapshot_disk_instant, snapshot_disk_with, stdin_is_tty, stdout_is_tty, sync_filesystems,
+    write_private_atomic, write_private_file_in_user_dir,
 };
 use crate::tasks::{TaskSpec, build_task_registry, execute_task, select_tasks};
-use chrono::{Local, Utc};
+use chrono::Local;
 use clap::Parser;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn build_report(
-    args: &CliArgs,
-    ctx: &RunContext,
-    os_name: &str,
-    host: &str,
-    kernel: &str,
-    disk_before: &DiskSnapshot,
-    disk_after: &DiskSnapshot,
-    results: &[TaskResult],
-    pending: Vec<String>,
-) -> Report {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for item in results {
-        *counts.entry(item.status.as_str().to_string()).or_insert(0) += 1;
-    }
-    let generated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let net_root = if args.dry_run {
-        0
-    } else {
-        disk_after.root_avail_bytes as i128 - disk_before.root_avail_bytes as i128
-    };
-    let net_boot = if args.dry_run {
-        0
-    } else {
-        disk_after.boot_avail_bytes as i128 - disk_before.boot_avail_bytes as i128
-    };
-    Report {
-        schema_version: SCHEMA_VERSION,
-        script_version: SCRIPT_VERSION.to_string(),
-        timestamp_utc: Utc::now().to_rfc3339(),
-        generated_at,
-        host: host.to_string(),
-        os_name: os_name.to_string(),
-        kernel_running: kernel.to_string(),
-        mode: if args.dry_run {
-            "dry-run".to_string()
-        } else {
-            "live".to_string()
-        },
-        cleanup_tier: if args.no_cleanup {
-            "none".to_string()
-        } else {
-            args.cleanup.as_str().to_string()
-        },
-        pending,
-        reboot_required: ctx.reboot_required.load(Ordering::Relaxed),
-        reboot_reasons: ctx.reboot_reasons(),
-        services_to_restart: ctx.services_to_restart(),
-        action_notices: ctx.action_notices(),
-        manual_sudo_commands: ctx.sudo.manual_commands(),
-        summary_counts: counts,
-        disk_before: disk_before.clone(),
-        disk_after: disk_after.clone(),
-        net_root_reclaimed_bytes: net_root,
-        net_boot_reclaimed_bytes: net_boot,
-        results: results.to_vec(),
-    }
-}
-
-fn render_summary(
-    console: &Console,
-    results: &[TaskResult],
-    ctx: &RunContext,
-    disk_before: &DiskSnapshot,
-    disk_after: &DiskSnapshot,
-) {
-    if console.json_mode {
-        return;
-    }
-    println!();
-    let rule = "=".repeat(98);
-    println!("{}", console.bold(&rule));
-    let mode_lbl = if ctx.dry_run {
-        "DRY-RUN / CHECK".to_string()
-    } else {
-        format!("LIVE (cleanup={})", ctx.args.cleanup.as_str())
-    };
-    println!(
-        "{}",
-        console.bold(&format!(
-            "  WORKSTATION UPDATE & NVME RECLAMATION SUMMARY  [{mode_lbl}]"
-        ))
-    );
-    println!("{}", console.bold(&rule));
-    let hdr = format!(
-        "  {:<18} {:<42} {:<11} {:<24} {:>6}",
-        "Layer", "Component", "Status", "Before -> After", "Time"
-    );
-    println!("{}", console.bold(&hdr));
-    println!("  {}", "-".repeat(94));
-
-    for r in results {
-        let mut ba = if r.before == r.after {
-            r.before.clone()
-        } else {
-            format!("{} -> {}", r.before, r.after)
-        };
-        if r.reclaimed_bytes > 0 {
-            ba = format!("reclaimed {}", fmt_bytes(r.reclaimed_bytes));
-        } else if r.estimated_reclaim_bytes > 0 {
-            ba = format!("~{} est.", fmt_bytes(r.estimated_reclaim_bytes));
-        }
-        let ba_trim = if ba.chars().count() > 24 {
-            let cut: String = ba.chars().take(21).collect();
-            format!("{cut}...")
-        } else {
-            ba
-        };
-        let name_trim: String = r.name.chars().take(42).collect();
-        let badge = console.status_badge(r.status);
-        let pad = 11usize.saturating_sub(r.status.as_str().len());
-        println!(
-            "  {:<18} {:<42} {}{} {:<24} {:>5.1}s",
-            r.layer,
-            name_trim,
-            badge,
-            " ".repeat(pad),
-            ba_trim,
-            r.duration_s
-        );
-        for note in r.notes.iter().take(4) {
-            println!("{}", console.dim(&format!("      - {note}")));
-        }
-        if let Some(ref err) = r.error {
-            println!("{}", console.red(&format!("      ! {err}")));
-        }
-    }
-
-    let net_root = disk_after.root_avail_bytes as i128 - disk_before.root_avail_bytes as i128;
-    let net_boot = disk_after.boot_avail_bytes as i128 - disk_before.boot_avail_bytes as i128;
-    let est_total: u64 = results
-        .iter()
-        .map(|r| r.estimated_reclaim_bytes)
-        .fold(0, u64::saturating_add);
-    let app_total: u64 = results
-        .iter()
-        .map(|r| r.reclaimed_bytes)
-        .fold(0, u64::saturating_add);
-
-    println!();
-    println!("{}", console.bold("  NVMe Storage Accounting:"));
-    if ctx.dry_run {
-        println!(
-            "    / (Btrfs):     currently {} available (dry-run: 0 bytes modified)",
-            fmt_bytes(disk_before.root_avail_bytes)
-        );
-        if let Some(bu) = disk_before.btrfs_used_bytes {
-            println!("    Btrfs phys:    currently {} physical used", fmt_bytes(bu));
-        }
-        println!(
-            "    /boot (ext4):  currently {} available",
-            fmt_bytes(disk_before.boot_avail_bytes)
-        );
-        println!("    Estimated apparent reclaimable: ~{}", fmt_bytes(est_total));
-    } else {
-        println!(
-            "    / (Btrfs):     avail {} -> {}  (net delta: {})",
-            fmt_bytes(disk_before.root_avail_bytes),
-            fmt_bytes(disk_after.root_avail_bytes),
-            fmt_signed_bytes(net_root)
-        );
-        if let (Some(bu), Some(au)) = (disk_before.btrfs_used_bytes, disk_after.btrfs_used_bytes) {
-            let b_reclaimed = bu as i128 - au as i128;
-            println!(
-                "    Btrfs phys:    used  {} -> {}  (freed: {})",
-                fmt_bytes(bu),
-                fmt_bytes(au),
-                fmt_signed_bytes(b_reclaimed)
-            );
-        }
-        println!(
-            "    /boot (ext4):  avail {} -> {}  (net delta: {})",
-            fmt_bytes(disk_before.boot_avail_bytes),
-            fmt_bytes(disk_after.boot_avail_bytes),
-            fmt_signed_bytes(net_boot)
-        );
-        println!("    Reported apparent cleaned:      ~{}", fmt_bytes(app_total));
-    }
-
-    let reboot_req = ctx.reboot_required.load(Ordering::Relaxed);
-    let svcs = ctx.services_to_restart();
-    let notices = ctx.action_notices();
-    let manual = ctx.sudo.manual_commands();
-    if reboot_req || !svcs.is_empty() || !notices.is_empty() || !manual.is_empty() {
-        println!();
-        println!(
-            "{}",
-            console.bold(&console.yellow("  Action Required / Notices:"))
-        );
-        if reboot_req {
-            println!(
-                "{}",
-                console.red(&format!(
-                    "    * REBOOT RECOMMENDED: {}",
-                    ctx.reboot_reasons().join("; ")
-                ))
-            );
-        }
-        for s in &svcs {
-            println!("{}", console.yellow(&format!("    * Service restart suggested: {s}")));
-        }
-        for n in &notices {
-            println!("    * {n}");
-        }
-        if !manual.is_empty() {
-            println!(
-                "{}",
-                console.cyan("    * Privileged commands skipped (--no-sudo / non-TTY):")
-            );
-            for mc in &manual {
-                println!("        {mc}");
-            }
-        }
-    }
-    if let Some(ref lp) = console.log_path {
-        println!("{}", console.dim(&format!("\n  Full log saved to: {}", lp.display())));
-    }
-    println!("{}", console.bold(&rule));
-}
 
 fn run_main(args: CliArgs) -> i32 {
     let registry = build_task_registry();
     if args.list {
-        println!("{:<20} {:<18} {:<6} {:<6} Name", "ID", "Layer", "Phase", "Sudo");
+        println!(
+            "{:<20} {:<18} {:<6} {:<6} Name",
+            "ID", "Layer", "Phase", "Sudo"
+        );
         println!("{}", "-".repeat(82));
         for s in &registry {
             println!(
@@ -295,14 +78,15 @@ fn run_main(args: CliArgs) -> i32 {
         }
     };
 
+    let eff_cleanup = args.effective_cleanup();
     let selected_ids: HashSet<&str> = selected.iter().map(|s| s.id).collect();
-    if selected_ids.contains("clean-aggressive") && args.cleanup != CleanupTier::Aggressive {
+    if selected_ids.contains("clean-aggressive") && eff_cleanup != CleanupTier::Aggressive {
         eprintln!(
             "[ERROR] Task 'clean-aggressive' requires --cleanup aggressive (plus --confirm-aggressive non-interactively)."
         );
         return EXIT_FATAL;
     }
-    let needs_aggressive_gate = (args.cleanup == CleanupTier::Aggressive
+    let needs_aggressive_gate = (eff_cleanup == CleanupTier::Aggressive
         || selected_ids.contains("clean-aggressive"))
         && !args.dry_run
         && !args.no_cleanup;
@@ -314,7 +98,8 @@ fn run_main(args: CliArgs) -> i32 {
             return EXIT_FATAL;
         }
         eprint!(
-            "Type AGGRESSIVE to confirm Tier 3 cleanup (lab-rust-migration scratch, old kernels keep>=2, >30d Downloads installers): "
+            "{}",
+            crate::tasks::cleanup::format_aggressive_cli_confirmation()
         );
         let _ = io::stderr().flush();
         let mut resp = String::new();
@@ -325,6 +110,7 @@ fn run_main(args: CliArgs) -> i32 {
     }
 
     let hp = HostPaths::for_home(None);
+    let raw_inherited_path = InheritedPath::capture_from_process_env();
     let env_map = build_canonical_env(&hp);
     let os_rel = parse_os_release();
     let os_name = os_rel
@@ -335,6 +121,8 @@ fn run_main(args: CliArgs) -> i32 {
     let kernel = kernel_release();
 
     // Log file resolution: zero disk writes by default in --dry-run
+    let log_path_is_user_selected =
+        !args.log_file.is_empty() && !args.log_file.eq_ignore_ascii_case("none");
     let log_path: Option<PathBuf> = if args.log_file.eq_ignore_ascii_case("none") {
         None
     } else if !args.log_file.is_empty() {
@@ -343,13 +131,25 @@ fn run_main(args: CliArgs) -> i32 {
         None
     } else {
         let ts = Local::now().format("%Y%m%d-%H%M%S");
-        Some(hp.local_state.join("update-py").join("runs").join(format!("{ts}.log")))
+        Some(
+            hp.local_state
+                .join("update-py")
+                .join("runs")
+                .join(format!("{ts}.log")),
+        )
     };
 
     let stream_mode = args.stream;
     let json_quiet = args.json_stdout || stream_mode;
     let use_color = !args.no_color && env::var_os("NO_COLOR").is_none() && stdout_is_tty();
-    let console = match Console::new(use_color, args.quiet, args.verbose, json_quiet, log_path) {
+    let console = match Console::new_with_log_policy(
+        use_color,
+        args.quiet,
+        args.verbose,
+        json_quiet,
+        log_path,
+        !log_path_is_user_selected,
+    ) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             eprintln!("[ERROR] Could not open log file: {e}");
@@ -369,7 +169,10 @@ fn run_main(args: CliArgs) -> i32 {
             return EXIT_LOCKED;
         }
         Err(e) => {
-            console.err(&format!("Could not acquire lock {}: {e}", lock.path.display()));
+            console.err(&format!(
+                "Could not acquire lock {}: {e}",
+                lock.path.display()
+            ));
             return EXIT_FATAL;
         }
     }
@@ -378,6 +181,10 @@ fn run_main(args: CliArgs) -> i32 {
         console.warn("No tasks matched the provided filters.");
         return EXIT_OK;
     }
+
+    let cancel = CancelToken::new();
+    let _cancel_guard = install_cancel_watcher(Arc::clone(&cancel), stream_mode);
+    let budget = ConcurrencyBudget::new(args.workers.max(1));
 
     let sudo = Arc::new(SudoSession::new(!args.no_sudo && !args.dry_run));
     let priv_names: Vec<&str> = selected
@@ -389,16 +196,18 @@ fn run_main(args: CliArgs) -> i32 {
         sudo.acquire(&console, &priv_names);
     }
 
-    // Ultra-fast (~15 us) instant statvfs disk snapshot so Frame 0 emits in < 1ms!
-    // Exact Btrfs usage & /proc open-FD cache are populated lazily in parallel with tasks.
+    // Ultra-fast (~15 us) instant statvfs disk snapshot so Frame 0 emits in < 1ms.
+    // Exact Btrfs usage is populated via a single shared `BtrfsProbe` (zero duplicate btrfs calls).
     let disk_instant = snapshot_disk_instant();
     let disk_before_shared = Arc::new(Mutex::new(disk_instant.clone()));
+    let btrfs_probe = Arc::new(BtrfsProbe::new());
 
     let cleaner = SafeCleaner::new(
         build_protected_paths(&hp),
         env_map.clone(),
         Arc::clone(&console),
         args.dry_run,
+        Arc::clone(&cancel),
     );
     let xdg_cache_root = env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
@@ -406,23 +215,27 @@ fn run_main(args: CliArgs) -> i32 {
         .unwrap_or_else(|| hp.home.join(".cache"));
     let http_cache_path = xdg_cache_root.join("ai-control").join("http-cache.json");
     let allow_cache_write = stream_mode || !args.dry_run;
-    let http = HttpClient::new_configured(args.dry_run, Some(http_cache_path), allow_cache_write);
+    let http = HttpClient::new_configured(args.dry_run, Some(http_cache_path), allow_cache_write)
+        .with_concurrency(Arc::clone(&budget), Arc::clone(&cancel));
     let ctx = Arc::new(RunContext::new(
         args.clone(),
         hp.clone(),
         os_rel,
         env_map.clone(),
+        raw_inherited_path,
         Arc::clone(&console),
         Arc::clone(&sudo),
         cleaner,
         http,
-        args.dry_run.then(|| disk_instant.clone()),
+        Arc::clone(&cancel),
+        Arc::clone(&budget),
+        Arc::clone(&btrfs_probe),
     ));
 
     let mode_str = if args.dry_run {
         "CHECK / DRY-RUN".to_string()
     } else {
-        format!("UPDATE + CLEANUP ({})", args.cleanup.as_str())
+        format!("UPDATE + CLEANUP ({})", eff_cleanup.as_str())
     };
     console.info(&console.bold(&format!(
         "==> ai-control-updater v{SCRIPT_VERSION} [{mode_str}] ({} tasks)",
@@ -430,159 +243,183 @@ fn run_main(args: CliArgs) -> i32 {
     )));
 
     let selected_order: Vec<&'static str> = selected.iter().map(|s| s.id).collect();
-    let completed: Arc<Mutex<HashMap<String, TaskResult>>> = Arc::new(Mutex::new(HashMap::new()));
-    let stream_out_lock = Arc::new(Mutex::new(()));
+    let emitter = StreamEmitter::new(
+        stream_mode,
+        selected_order.clone(),
+        STREAM_COALESCE_INTERVAL,
+    );
 
-    let emit_frame = |final_disk: Option<&DiskSnapshot>| {
-        if !stream_mode {
-            return;
-        }
-        let _g = stream_out_lock.lock();
-        let map = completed.lock().unwrap_or_else(|e| e.into_inner());
-        let ordered: Vec<TaskResult> = selected_order
-            .iter()
-            .filter_map(|id| map.get(*id).cloned())
-            .collect();
-        let pending: Vec<String> = selected_order
-            .iter()
-            .filter(|id| !map.contains_key(**id))
-            .map(|id| (*id).to_string())
-            .collect();
-        drop(map);
-        let cur_disk_before = disk_before_shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let report = build_report(
-            &args,
-            &ctx,
-            &os_name,
-            &host,
-            &kernel,
-            &cur_disk_before,
-            final_disk.unwrap_or(&cur_disk_before),
-            &ordered,
-            pending,
-        );
-        if let Ok(line) = serde_json::to_string(&report) {
-            let mut out = io::stdout().lock();
-            // Silently ignore BrokenPipe if GNOME popover closes mid-stream
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        }
-    };
+    let make_report =
+        |ordered: &[TaskResult], pending: Vec<String>, final_disk: Option<&DiskSnapshot>| {
+            let cur_before = disk_before_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            build_report(
+                &args,
+                &ctx,
+                &os_name,
+                &host,
+                &kernel,
+                &cur_before,
+                final_disk.unwrap_or(&cur_before),
+                ordered,
+                pending,
+                &selected_order,
+            )
+        };
 
-    let record_and_stream = |res: TaskResult| -> TaskResult {
-        {
-            let mut map = completed.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(res.id.clone(), res.clone());
-        }
-        emit_frame(None);
-        res
-    };
+    // Immediate Frame 0 so the GNOME Shell widget renders NVMe gauges & pending chips in < 1ms.
+    emitter.emit_frame_zero(Some(&cancel), |ordered, pending| {
+        make_report(ordered, pending, None)
+    });
 
-    // Immediate frame 0 so the GNOME Shell widget renders NVMe gauges & pending chips in < 1ms!
-    emit_frame(None);
-
-    let results: Vec<TaskResult> = if args.dry_run && args.workers > 1 {
-        // ULTRA-FAST CONCURRENT READ-ONLY MODE:
-        // Enrich Btrfs usage concurrently with all read-only tasks on lightweight OS threads
-        // so blocking I/O & subprocesses NEVER starve Rayon's CPU/FS pool or delay Frame 0!
+    let results: Vec<TaskResult> = if args.dry_run {
+        // Bounded concurrent read-only check mode honoring `--workers` + cooperative cancellation.
+        let max_workers = args.workers.max(1);
         thread::scope(|s| {
             let db_shared = &disk_before_shared;
             let env_ref = &env_map;
-            let ctx_btrfs = &ctx;
+            let probe_ref = &btrfs_probe;
             let snap_base = disk_instant.clone();
+            let cancel_btrfs = &cancel;
+            let budget_btrfs = &budget;
             s.spawn(move || {
-                let full = enrich_btrfs_usage(snap_base, env_ref);
-                ctx_btrfs.set_btrfs_disk_snapshot(full.clone());
-                *db_shared.lock().unwrap_or_else(|e| e.into_inner()) = full;
+                if !cancel_btrfs.is_cancelled() {
+                    let full = probe_ref.get_or_probe(
+                        snap_base,
+                        env_ref,
+                        Some(cancel_btrfs),
+                        Some(budget_btrfs),
+                    );
+                    *db_shared.lock().unwrap_or_else(|e| e.into_inner()) = full;
+                }
             });
-            for &spec in &selected {
-                let ctx_ref = &ctx;
-                let rec = &record_and_stream;
-                s.spawn(move || {
-                    let res = execute_task(ctx_ref, spec);
-                    let _ = rec(res);
+
+            run_bounded_pool(selected.clone(), max_workers, Some(&cancel), |&spec| {
+                let res = execute_task(&ctx, spec);
+                emitter.record_and_maybe_emit(res, Some(&cancel), |ordered, pending| {
+                    make_report(ordered, pending, None)
                 });
-            }
+            });
         });
-        let map = completed.lock().unwrap_or_else(|e| e.into_inner());
-        selected_order
-            .iter()
-            .filter_map(|id| map.get(*id).cloned())
-            .collect()
+        emitter.ordered_results()
     } else {
-        // Populate full Btrfs usage before live mutations (or single-worker check)
+        // Populate full Btrfs usage once before live mutations
         {
-            let full = enrich_btrfs_usage(disk_instant.clone(), &env_map);
-            ctx.set_btrfs_disk_snapshot(full.clone());
+            let full = btrfs_probe.get_or_probe(
+                disk_instant.clone(),
+                &env_map,
+                Some(&cancel),
+                Some(&budget),
+            );
             *disk_before_shared.lock().unwrap_or_else(|e| e.into_inner()) = full;
         }
         let mut out = Vec::with_capacity(selected.len());
+        let run_one = |spec: TaskSpec| -> TaskResult {
+            let res = execute_task(&ctx, spec);
+            emitter.record_and_maybe_emit(res, Some(&cancel), |ordered, pending| {
+                make_report(ordered, pending, None)
+            })
+        };
+
         // Phase 1: Privileged system/drivers (strictly serial)
         for &spec in selected.iter().filter(|s| s.phase == 1) {
-            out.push(record_and_stream(execute_task(&ctx, spec)));
+            if cancel.is_cancelled() {
+                break;
+            }
+            out.push(run_one(spec));
         }
-        // Phase 2: User-space (Rust chain serialized, rest bounded concurrent on OS threads)
-        let p2: Vec<TaskSpec> = selected.iter().copied().filter(|s| s.phase == 2).collect();
-        let is_rust = |id: &str| matches!(id, "rustup" | "cargo-deny" | "kani" | "verus");
-        let rust_chain: Vec<TaskSpec> = p2.iter().copied().filter(|s| is_rust(s.id)).collect();
-        let other_p2: Vec<TaskSpec> = p2.iter().copied().filter(|s| !is_rust(s.id)).collect();
 
-        if args.workers <= 1 {
-            for spec in p2 {
-                out.push(record_and_stream(execute_task(&ctx, spec)));
-            }
-        } else {
-            let p2_map: Arc<Mutex<HashMap<String, TaskResult>>> = Arc::new(Mutex::new(HashMap::new()));
-            let p2_workers = args.workers.clamp(2, 16);
-            let queue = Mutex::new(other_p2.into_iter());
-            thread::scope(|s| {
-                if !rust_chain.is_empty() {
-                    let ctx_ref = &ctx;
-                    let rec = &record_and_stream;
-                    let map_ref = &p2_map;
-                    let chain = &rust_chain;
-                    s.spawn(move || {
-                        for &spec in chain {
-                            let r = rec(execute_task(ctx_ref, spec));
-                            map_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(r.id.clone(), r);
-                        }
-                    });
+        // Phase 2: User-space (Rust chain serialized, rest strictly bounded to `--workers`)
+        if !cancel.is_cancelled() {
+            let p2: Vec<TaskSpec> = selected.iter().copied().filter(|s| s.phase == 2).collect();
+            let is_rust = |id: &str| matches!(id, "rustup" | "cargo-deny" | "kani" | "verus");
+            let rust_chain: Vec<TaskSpec> = p2.iter().copied().filter(|s| is_rust(s.id)).collect();
+            let other_p2: Vec<TaskSpec> = p2.iter().copied().filter(|s| !is_rust(s.id)).collect();
+
+            if args.workers <= 1 {
+                for spec in p2 {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    out.push(run_one(spec));
                 }
-                for _ in 0..p2_workers {
-                    let ctx_ref = &ctx;
-                    let rec = &record_and_stream;
-                    let map_ref = &p2_map;
-                    let q_ref = &queue;
-                    s.spawn(move || {
-                        loop {
-                            let next = q_ref.lock().unwrap_or_else(|e| e.into_inner()).next();
-                            let Some(spec) = next else { break };
-                            let r = rec(execute_task(ctx_ref, spec));
-                            map_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(r.id.clone(), r);
-                        }
-                    });
-                }
-            });
-            let guard = p2_map.lock().unwrap_or_else(|e| e.into_inner());
-            for spec in &p2 {
-                if let Some(r) = guard.get(spec.id) {
-                    out.push(r.clone());
+            } else {
+                let p2_map: Mutex<HashMap<String, TaskResult>> = Mutex::new(HashMap::new());
+                let total_budget = args.workers.clamp(2, 16);
+                let other_workers = if rust_chain.is_empty() {
+                    total_budget
+                } else {
+                    (total_budget - 1).max(1)
+                };
+                thread::scope(|s| {
+                    if !rust_chain.is_empty() {
+                        let map_ref = &p2_map;
+                        let chain = &rust_chain;
+                        let run_ref = &run_one;
+                        let cancel_ref = &cancel;
+                        s.spawn(move || {
+                            for &spec in chain {
+                                if cancel_ref.is_cancelled() {
+                                    break;
+                                }
+                                let r = run_ref(spec);
+                                map_ref
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(r.id.clone(), r);
+                            }
+                        });
+                    }
+                    let other_results =
+                        run_bounded_pool(other_p2, other_workers, Some(&cancel), |&spec| {
+                            run_one(spec)
+                        });
+                    let mut guard = p2_map.lock().unwrap_or_else(|e| e.into_inner());
+                    for r in other_results {
+                        guard.insert(r.id.clone(), r);
+                    }
+                });
+                let guard = p2_map.lock().unwrap_or_else(|e| e.into_inner());
+                for spec in &p2 {
+                    if let Some(r) = guard.get(spec.id) {
+                        out.push(r.clone());
+                    }
                 }
             }
         }
+
         // Phase 3: Git repos & post-pull sync hooks (serial)
         for &spec in selected.iter().filter(|s| s.phase == 3) {
-            out.push(record_and_stream(execute_task(&ctx, spec)));
+            if cancel.is_cancelled() {
+                break;
+            }
+            out.push(run_one(spec));
         }
+
         // Phase 4: NVMe cleanup engine (serial for accurate byte accounting)
         for &spec in selected.iter().filter(|s| s.phase == 4) {
-            out.push(record_and_stream(execute_task(&ctx, spec)));
+            if cancel.is_cancelled() {
+                break;
+            }
+            out.push(run_one(spec));
         }
         out
     };
+
+    if cancel.is_cancelled() {
+        return finalize_cancelled_run(
+            &cancel,
+            &emitter,
+            &console,
+            &results,
+            &ctx.action_notices(),
+            &mut io::stderr().lock(),
+            &mut io::stdout().lock(),
+            |ordered, pending| make_report(ordered, pending, None),
+        );
+    }
 
     ctx.http.flush_cache();
 
@@ -591,12 +428,32 @@ fn run_main(args: CliArgs) -> i32 {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let disk_after = if args.dry_run {
-        // Dry-run performs zero mutations, so reuse disk_before without a redundant btrfs spawn!
         disk_before.clone()
     } else {
-        sync_filesystems();
-        snapshot_disk(&env_map)
+        // R18-11: Skip redundant global `sync()` when every task was a no-op!
+        if should_sync_after_run(args.dry_run, &results) {
+            sync_filesystems();
+        }
+        snapshot_disk_with(&env_map, Some(&cancel), Some(&budget))
     };
+
+    // Emit final authoritative NDJSON frame (with completed Btrfs/post-sync disk accounting)
+    emitter.emit_final(Some(&cancel), |ordered, pending| {
+        make_report(ordered, pending, Some(&disk_after))
+    });
+
+    if cancel.is_cancelled() {
+        return finalize_cancelled_run(
+            &cancel,
+            &emitter,
+            &console,
+            &results,
+            &ctx.action_notices(),
+            &mut io::stderr().lock(),
+            &mut io::stdout().lock(),
+            |ordered, pending| make_report(ordered, pending, Some(&disk_after)),
+        );
+    }
 
     render_summary(&console, &results, &ctx, &disk_before, &disk_after);
 
@@ -610,33 +467,25 @@ fn run_main(args: CliArgs) -> i32 {
         &disk_after,
         &results,
         Vec::new(),
+        &selected_order,
     );
 
-    // Persist UI snapshot ONLY in --stream mode, explicit --snapshot-file, or live runs
-    // (preserving Gate S8 zero-mutation guarantee for plain --dry-run!).
-    let snap_path: Option<PathBuf> = if args.snapshot_file.eq_ignore_ascii_case("none") {
-        None
-    } else if !args.snapshot_file.is_empty() {
-        Some(expand_tilde(&args.snapshot_file))
-    } else if stream_mode || !args.dry_run {
-        let xdg_cache = env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| hp.home.join(".cache"));
-        Some(xdg_cache.join("ai-control").join("updater-snapshot.json"))
-    } else {
-        None
-    };
-
-    if let Some(ref sp) = snap_path
+    let explicit_snapshot =
+        !args.snapshot_file.is_empty() && !args.snapshot_file.eq_ignore_ascii_case("none");
+    if let Some(ref sp) = resolve_snapshot_path(&args, &hp, stream_mode, false)
         && let Ok(pretty) = serde_json::to_string_pretty(&report)
     {
-        if let Some(parent) = sp.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp_p = sp.with_file_name(format!(".upd-snap.{}.tmp", tmp_tag()));
-        if fs::write(&tmp_p, format!("{pretty}\n")).is_ok() {
-            let _ = fs::rename(&tmp_p, sp);
+        let payload = format!("{pretty}\n");
+        let write_res = if explicit_snapshot {
+            write_private_file_in_user_dir(sp, payload.as_bytes())
+        } else {
+            write_private_atomic(sp, payload.as_bytes())
+        };
+        if let Err(e) = write_res
+            && explicit_snapshot
+        {
+            eprintln!("[ERROR] Failed to write snapshot {}: {e}", sp.display());
+            return EXIT_FATAL;
         }
     }
 
@@ -644,20 +493,21 @@ fn run_main(args: CliArgs) -> i32 {
         && let Ok(pretty) = serde_json::to_string_pretty(&report)
     {
         let rp = expand_tilde(&args.json_report);
-        if let Some(parent) = rp.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Err(e) = write_private_file_in_user_dir(&rp, format!("{pretty}\n").as_bytes()) {
+            eprintln!("[ERROR] Failed to write JSON report {}: {e}", rp.display());
+            return EXIT_FATAL;
         }
-        let _ = fs::write(&rp, format!("{pretty}\n"));
     }
 
-    if args.json_stdout && !stream_mode
+    if args.json_stdout
+        && !stream_mode
         && let Ok(pretty) = serde_json::to_string_pretty(&report)
     {
         let mut out = io::stdout().lock();
-        if let Err(e) = writeln!(out, "{pretty}") {
-            if e.kind() == io::ErrorKind::BrokenPipe {
-                return EXIT_OK;
-            }
+        if let Err(e) = writeln!(out, "{pretty}")
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            return EXIT_OK;
         }
     }
 
@@ -678,6 +528,50 @@ fn run_main(args: CliArgs) -> i32 {
         return EXIT_UPDATES_AVAILABLE;
     }
     EXIT_OK
+}
+
+/// Finalize a cancelled run (R19-05 / R20-03):
+/// - ALWAYS persists secret-redacted cancellation/quarantine recovery guidance to the configured
+///   log file — INCLUDING when cancellation was triggered by `BrokenPipe`!
+/// - On `BrokenPipe`, keeps stdout/stderr completely quiet and returns `EXIT_OK`.
+/// - On signal cancellation, emits a final cancelled `--stream` frame and writes recovery lines
+///   to `stderr_writer` before returning `EXIT_CANCELLED`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_cancelled_run<WStd, WStream, F>(
+    cancel: &CancelToken,
+    emitter: &StreamEmitter,
+    console: &Console,
+    results: &[TaskResult],
+    notices: &[String],
+    stderr_writer: &mut WStd,
+    stream_writer: &mut WStream,
+    build_report: F,
+) -> i32
+where
+    WStd: Write,
+    WStream: Write,
+    F: FnOnce(&[TaskResult], Vec<String>) -> crate::model::Report,
+{
+    let recovery_lines = collect_cancellation_recovery_lines(results, notices);
+    for line in &recovery_lines {
+        console.log_only(&format!("cancelled — recovery: {line}"));
+    }
+    if cancel.is_broken_pipe() {
+        return EXIT_OK;
+    }
+    emitter.emit_cancelled_with(stream_writer, cancel, build_report);
+    let _ = emit_cancellation_recovery(stderr_writer, results, notices);
+    EXIT_CANCELLED
+}
+
+/// Decide whether a final global `sync()` is warranted after a run (R18-11):
+/// skip expensive whole-system `sync()` in dry-run OR when every task was a no-op
+/// (`UpToDate` / `Skipped` / `Deferred` / `Failed` with zero reclaimed bytes)!
+pub(crate) fn should_sync_after_run(dry_run: bool, results: &[TaskResult]) -> bool {
+    !dry_run
+        && results
+            .iter()
+            .any(|r| matches!(r.status, Status::Updated | Status::Cleaned) || r.reclaimed_bytes > 0)
 }
 
 fn main() {

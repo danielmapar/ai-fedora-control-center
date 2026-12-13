@@ -7,3 +7,4 @@ __pycache__/
 verify/out-*/
 *.log
 *.json.tmp
+extension/ai-control@danielmapar/stylesheet.css

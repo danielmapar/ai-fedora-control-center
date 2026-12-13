@@ -17,7 +17,7 @@ path = "src/bin/ai-controld.rs"
 
 [[bin]]
 name = "ai-control-hw"
-path = "src/bin/ai-control-hw.rs"
+path = "src/bin/ai-control-hw/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

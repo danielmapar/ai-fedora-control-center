@@ -1,27 +1,8 @@
 // AI Fedora Control Center — Tab 3: Optimize (Storage, Plain-English Speed Tuning & Cleanup).
+// Zero static sibling imports: receives widgets & presentation via factory opts.
 
 import GLib from 'gi://GLib';
 import St from 'gi://St';
-
-import {
-    ALIGN, AcBar, add, clip, fmtBytes, fmtGiB, hbox, lbl, makeChip, makeDrawer,
-    makeRingStack, maxLevel, num, vbox, wrapped,
-} from './widgets.js';
-
-const CLEAN_ROWS = [
-    {id: 'clean-safe-caches', title: 'Browser & App Caches', icon: 'user-trash-symbolic'},
-    {id: 'clean-system', title: 'System & Package Caches', icon: 'drive-harddisk-symbolic'},
-    {id: 'clean-podman', title: 'Containers & Images', icon: 'package-x-generic-symbolic'},
-    {id: 'clean-versions', title: 'Old Tool Versions', icon: 'document-open-recent-symbolic'},
-    {id: 'clean-deep', title: 'Dev Builds & Worktrees', icon: 'applications-development-symbolic'},
-];
-
-function setChip(chip, text, level) {
-    chip.style_class = `ac-chip ac-level-${level}`;
-    const kids = chip.get_children();
-    if (kids[1])
-        kids[1].text = text;
-}
 
 function pctLevel(pct, warnAt = 80, badAt = 92) {
     if (pct >= badAt)
@@ -31,14 +12,37 @@ function pctLevel(pct, warnAt = 80, badAt = 92) {
     return 'ok';
 }
 
-export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}) {
+export function createOptimizeTab({
+    widgets,
+    gauges,
+    presentation = null,
+    cleanupPower,
+    runHwCmd,
+    launchUpdaterTerminal,
+    scheduleFit,
+    scrollIntoView,
+}) {
+    const {
+        ALIGN, add, clip, fmtBytes, fmtGiB, hbox, lbl, makeChip, makeDrawer,
+        maxLevel, num, setBtnEnabled, setChip, setClass, setLabel,
+        setText, setVisible, vbox, wrapped,
+    } = widgets;
+    const {AcBar, makeRingStack} = gauges;
+    const {
+        CLEAN_ROWS, computeOptimizeUpdaterBadgeLevel, normalizeTypography, reduceCleanupPresentation,
+    } = cleanupPower;
+    const deriveOptFeedback = presentation?.deriveOptimizeStreamFeedback;
+
     const page = vbox('ac-tab-page ac-optimize', {x_expand: true});
 
     let updSnap = null;
+    let updLoading = false;
+    let updError = null;
     let hwSnap = null;
     let busy = false;
     let destroyed = false;
     let feedbackTimerId = 0;
+    let optFeedbackState = {lastSig: null, sawOptimizeFault: null, tracking: false};
 
     // -------------------------------------------------------------------------
     // 1. Storage & Memory Hero Card
@@ -59,7 +63,6 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
     add(heroTop, diskRing.stack, heroInfo);
     heroCard.add_child(heroTop);
 
-    // /boot & Memory bars
     const bootHead = hbox('ac-extra-head', {x_expand: true, y_align: ALIGN.CENTER});
     const bootVal = lbl('—', 'ac-extra-value', {y_align: ALIGN.CENTER});
     add(bootHead, lbl('/boot Partition', 'ac-extra-label', {x_expand: true}), bootVal);
@@ -100,15 +103,25 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
         style_class: 'ac-button',
         can_focus: true,
         x_expand: true,
+        accessible_name: 'Quick Boost: reversible tuning, clean cache drop, and SSD TRIM',
     });
+    toggleSpeedBtn.connect('key-focus-in', () => scrollIntoView?.(speedCard));
+    boostBtn.connect('key-focus-in', () => scrollIntoView?.(speedCard));
     add(speedActions, toggleSpeedBtn, boostBtn);
 
     const feedbackLbl = wrapped('', 'ac-opt-feedback', {x_expand: true, visible: false});
 
-    // Collapsible Kernel & Maintenance Drawer (collapsed by default)
+    let syncKernelDrawer = () => {};
     const kernelDrawer = makeDrawer('Kernel & Maintenance', {
         summary: 'Strain · Cache · TRIM',
-        onToggle: () => scheduleFit?.(),
+        onFocus: btn => scrollIntoView?.(btn),
+        onToggle: open => {
+            if (open && hwSnap)
+                syncKernelDrawer(hwSnap);
+            scheduleFit?.();
+            if (open)
+                scrollIntoView?.(kernelDrawer.box);
+        },
     });
     const psiVal = lbl('CPU 0.0% · Mem 0.0% · Disk 0.0%', 'ac-kv-val');
     const swapVal = lbl('—', 'ac-kv-val');
@@ -123,6 +136,9 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
     const dropBtn = new St.Button({label: 'Drop Caches', style_class: 'ac-button', can_focus: true, x_expand: true});
     const trimBtn = new St.Button({label: 'Trim SSD', style_class: 'ac-button', can_focus: true, x_expand: true});
     const resetBtn = new St.Button({label: 'Defaults', style_class: 'ac-button', can_focus: true});
+    dropBtn.connect('key-focus-in', () => scrollIntoView?.(maintRow));
+    trimBtn.connect('key-focus-in', () => scrollIntoView?.(maintRow));
+    resetBtn.connect('key-focus-in', () => scrollIntoView?.(maintRow));
     add(maintRow, dropBtn, trimBtn, resetBtn);
 
     add(kernelDrawer.body,
@@ -136,30 +152,53 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
     page.add_child(speedCard);
 
     // -------------------------------------------------------------------------
-    // 3. Storage Cleanup Card (5 in-place rows + calm Confirm/Cancel review bar)
+    // 3. Storage Cleanup Card (5 in-place rows + honest full-scope Confirm/Cancel)
     // -------------------------------------------------------------------------
     const cleanCard = vbox('ac-card', {x_expand: true});
     const cleanHead = hbox('ac-row-top', {x_expand: true, y_align: ALIGN.CENTER});
     const cleanTitle = lbl('Storage Cleanup', 'ac-gauge-label', {x_expand: true, y_align: ALIGN.CENTER});
-    const cleanTotalLbl = lbl('Scanning…', 'ac-section-aside', {y_align: ALIGN.CENTER});
+    const cleanTotalLbl = lbl('Waiting for check', 'ac-section-aside', {y_align: ALIGN.CENTER});
     add(cleanHead, cleanTitle, cleanTotalLbl);
 
     const rowsBox = vbox('ac-clean-rows', {x_expand: true});
     const cleanRowMap = new Map();
     for (const spec of CLEAN_ROWS) {
-        const row = hbox('ac-row ac-row-compact', {x_expand: true, y_align: ALIGN.CENTER});
+        let expanded = false;
+        const wrap = vbox('ac-cat-wrap', {x_expand: true});
+        const rowBtn = new St.Button({
+            style_class: 'ac-cat-row-btn',
+            can_focus: true,
+            x_expand: true,
+            accessible_name: `${spec.title} details`,
+        });
+        const row = hbox('ac-row ac-cat-row ac-row-compact', {x_expand: true, y_align: ALIGN.CENTER});
         const icon = new St.Icon({icon_name: spec.icon, style_class: 'ac-row-icon', y_align: ALIGN.CENTER});
         const txt = vbox('ac-row-text', {x_expand: true});
         const nameLbl = lbl(spec.title, 'ac-row-name', {x_expand: true});
-        const detLbl = lbl('Checking…', 'ac-row-detail', {x_expand: true});
+        const detLbl = lbl('Waiting for check…', 'ac-row-detail', {x_expand: true});
         add(txt, nameLbl, detLbl);
-        const chip = makeChip('0 B', 'idle');
+        const chip = makeChip('—', 'idle');
         add(row, icon, txt, chip);
-        rowsBox.add_child(row);
-        cleanRowMap.set(spec.id, {row, detLbl, chip});
+        rowBtn.set_child(row);
+
+        const detailBox = vbox('ac-cat-items', {x_expand: true, visible: false});
+        const fullDetLbl = wrapped('', 'ac-row-item', {x_expand: true});
+        detailBox.add_child(fullDetLbl);
+
+        rowBtn.connect('key-focus-in', () => scrollIntoView?.(wrap));
+        rowBtn.connect('clicked', () => {
+            expanded = !expanded;
+            setVisible(detailBox, expanded && fullDetLbl.text.length > 0);
+            scheduleFit?.();
+            if (expanded)
+                scrollIntoView?.(wrap);
+        });
+
+        add(wrap, rowBtn, detailBox);
+        rowsBox.add_child(wrap);
+        cleanRowMap.set(spec.id, {row, detLbl, fullDetLbl, detailBox, chip, isExpanded: () => expanded});
     }
 
-    // Primary Cleanup Buttons
     const cleanActions = hbox('ac-actions-row', {x_expand: true});
     const safeCleanBtn = new St.Button({
         label: 'Safe Clean',
@@ -167,62 +206,74 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
         can_focus: true,
         x_expand: true,
     });
-    safeCleanBtn.connect('clicked', () =>
-        launchUpdaterTerminal(['--cleanup-only', '--cleanup', 'safe'], 'AI Control — Safe Clean'));
-
     const deepCleanBtn = new St.Button({
         label: 'Deep Clean',
         style_class: 'ac-button',
         can_focus: true,
         x_expand: true,
     });
+    safeCleanBtn.connect('key-focus-in', () => scrollIntoView?.(cleanActions));
+    deepCleanBtn.connect('key-focus-in', () => scrollIntoView?.(cleanActions));
     add(cleanActions, safeCleanBtn, deepCleanBtn);
 
-    // Calm Persistent Inline Confirmation Bar for Deep Clean (NO 4s countdown!)
-    const deepConfirmBox = vbox('ac-confirm-bar', {x_expand: true, visible: false});
-    const deepConfirmText = wrapped(
-        'Removes stale dev build directories and verified merged git worktrees.',
-        'ac-opt-warn-note',
-        {x_expand: true}
-    );
-    const deepConfirmRow = hbox('ac-actions-row', {x_expand: true});
-    const deepGoBtn = new St.Button({
-        label: 'Confirm Deep Clean',
-        style_class: 'ac-button ac-button-armed',
-        can_focus: true,
-        x_expand: true,
-    });
-    const deepCancelBtn = new St.Button({
-        label: 'Cancel',
-        style_class: 'ac-button',
-        can_focus: true,
-    });
-    add(deepConfirmRow, deepGoBtn, deepCancelBtn);
-    add(deepConfirmBox, deepConfirmText, deepConfirmRow);
+    // Reusable calm persistent inline confirmation bar (Safe & Deep Clean — full scope disclosure)
+    const makeConfirmBar = (goLabel, goStyle, onConfirm) => {
+        const box = vbox('ac-confirm-bar', {x_expand: true, visible: false});
+        const text = wrapped('', 'ac-opt-warn-note', {x_expand: true});
+        const row = hbox('ac-actions-row', {x_expand: true});
+        const goBtn = new St.Button({label: goLabel, style_class: goStyle, can_focus: true, x_expand: true});
+        const cancelBtn = new St.Button({label: 'Cancel', style_class: 'ac-button', can_focus: true});
+        goBtn.connect('key-focus-in', () => scrollIntoView?.(box));
+        cancelBtn.connect('key-focus-in', () => scrollIntoView?.(box));
+        cancelBtn.connect('clicked', () => { setVisible(box, false); scheduleFit?.(); });
+        goBtn.connect('clicked', () => { setVisible(box, false); onConfirm(); });
+        add(row, goBtn, cancelBtn);
+        add(box, text, row);
+        return {box, text, goBtn, cancelBtn};
+    };
 
-    deepCleanBtn.connect('clicked', () => {
-        deepConfirmBox.visible = !deepConfirmBox.visible;
-        scheduleFit?.();
-    });
-    deepCancelBtn.connect('clicked', () => {
-        deepConfirmBox.visible = false;
-        scheduleFit?.();
-    });
-    deepGoBtn.connect('clicked', () => {
-        deepConfirmBox.visible = false;
-        launchUpdaterTerminal(['--cleanup-only', '--cleanup', 'deep'], 'AI Control — Deep Clean');
-    });
+    const safeConfirm = makeConfirmBar('Confirm Safe Clean', 'ac-button ac-button-accent', () =>
+        launchUpdaterTerminal(['--cleanup-only', '--cleanup', 'safe', '--snapshot-file', 'none'], 'AI Control — Safe Clean'));
+    const deepConfirm = makeConfirmBar('Confirm Deep Clean', 'ac-button ac-button-armed', () =>
+        launchUpdaterTerminal(['--cleanup-only', '--cleanup', 'deep', '--snapshot-file', 'none'], 'AI Control — Deep Clean'));
 
-    // Collapsed Aggressive Clean Drawer
+    // Collapsed Aggressive Clean Drawer (full cumulative disclosure: all unused Podman images, Downloads >30d & old kernels)
     const aggrDrawer = makeDrawer('Aggressive Clean', {
-        summary: 'Old kernels & scratch',
-        onToggle: () => scheduleFit?.(),
+        summary: 'Images · Downloads · Kernels',
+        onFocus: btn => scrollIntoView?.(btn),
+        onToggle: open => {
+            if (open) {
+                setVisible(safeConfirm.box, false);
+                setVisible(deepConfirm.box, false);
+            }
+            scheduleFit?.();
+            if (open)
+                scrollIntoView?.(aggrDrawer.box);
+        },
     });
-    const aggrNote = wrapped(
-        'Also prunes old kernels (keeps 2 newest + running) and hidden migration scratch.',
-        'ac-opt-warn-note',
-        {x_expand: true}
-    );
+
+    // R15-14: Enforce strict single active confirmation tier across Safe, Deep & Aggressive Clean!
+    safeCleanBtn.connect('clicked', () => {
+        const nextVis = !safeConfirm.box.visible;
+        if (nextVis)
+            aggrDrawer.setOpen(false);
+        setVisible(deepConfirm.box, false);
+        setVisible(safeConfirm.box, nextVis);
+        scheduleFit?.();
+        if (nextVis)
+            scrollIntoView?.(safeConfirm.box);
+    });
+    deepCleanBtn.connect('clicked', () => {
+        const nextVis = !deepConfirm.box.visible;
+        if (nextVis)
+            aggrDrawer.setOpen(false);
+        setVisible(safeConfirm.box, false);
+        setVisible(deepConfirm.box, nextVis);
+        scheduleFit?.();
+        if (nextVis)
+            scrollIntoView?.(deepConfirm.box);
+    });
+    const aggrNote = wrapped('', 'ac-opt-warn-note', {x_expand: true});
     const aggrRow = hbox('ac-actions-row', {x_expand: true});
     const aggrRunBtn = new St.Button({
         label: 'Confirm Aggressive Clean',
@@ -230,21 +281,33 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
         can_focus: true,
         x_expand: true,
     });
+    const aggrCancelBtn = new St.Button({
+        label: 'Cancel',
+        style_class: 'ac-button',
+        can_focus: true,
+        accessible_name: 'Cancel Aggressive Clean',
+    });
+    aggrRunBtn.connect('key-focus-in', () => scrollIntoView?.(aggrDrawer.box));
+    aggrCancelBtn.connect('key-focus-in', () => scrollIntoView?.(aggrDrawer.box));
+    aggrCancelBtn.connect('clicked', () => {
+        aggrDrawer.setOpen(false);
+        scheduleFit?.();
+    });
     aggrRunBtn.connect('clicked', () => {
         aggrDrawer.setOpen(false);
         launchUpdaterTerminal(
-            ['--cleanup-only', '--cleanup', 'aggressive', '--confirm-aggressive'],
+            ['--cleanup-only', '--cleanup', 'aggressive', '--confirm-aggressive', '--snapshot-file', 'none'],
             'AI Control — Aggressive Clean'
         );
     });
-    aggrRow.add_child(aggrRunBtn);
+    add(aggrRow, aggrRunBtn, aggrCancelBtn);
     add(aggrDrawer.body, aggrNote, aggrRow);
 
-    add(cleanCard, cleanHead, rowsBox, cleanActions, deepConfirmBox, aggrDrawer.box);
+    add(cleanCard, cleanHead, rowsBox, cleanActions, safeConfirm.box, deepConfirm.box, aggrDrawer.box);
     page.add_child(cleanCard);
 
     // -------------------------------------------------------------------------
-    // Hardware Speed Command Runner (error-first + destroyed guard!)
+    // Hardware Speed Command Runner (error-first + destroyed guard + setBtnEnabled)
     // -------------------------------------------------------------------------
     function showFeedback(text, isErr = false) {
         if (destroyed)
@@ -253,24 +316,24 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
             GLib.source_remove(feedbackTimerId);
             feedbackTimerId = 0;
         }
-        feedbackLbl.text = clip(text, 140);
-        feedbackLbl.style_class = isErr ? 'ac-opt-feedback ac-opt-error' : 'ac-opt-feedback';
-        feedbackLbl.visible = true;
+        setText(feedbackLbl, clip(normalizeTypography(text), 160));
+        setClass(feedbackLbl, isErr ? 'ac-opt-feedback ac-opt-error' : 'ac-opt-feedback');
+        setVisible(feedbackLbl, true);
         scheduleFit?.();
         feedbackTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, isErr ? 8 : 5, () => {
             feedbackTimerId = 0;
             if (!destroyed)
-                feedbackLbl.visible = false;
+                setVisible(feedbackLbl, false);
             return GLib.SOURCE_REMOVE;
         });
     }
 
     function setButtonsEnabled(en) {
-        toggleSpeedBtn.reactive = en;
-        boostBtn.reactive = en;
-        dropBtn.reactive = en;
-        trimBtn.reactive = en;
-        resetBtn.reactive = en;
+        setBtnEnabled(toggleSpeedBtn, en);
+        setBtnEnabled(boostBtn, en);
+        setBtnEnabled(dropBtn, en);
+        setBtnEnabled(trimBtn, en);
+        setBtnEnabled(resetBtn, en);
     }
 
     async function runOptimize(action, fallbackMsg) {
@@ -278,20 +341,31 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
             return;
         busy = true;
         setButtonsEnabled(false);
+        optFeedbackState = {...optFeedbackState, tracking: true};
         showFeedback(`Running ${action}…`, false);
         try {
             const res = await runHwCmd(['optimize', action]);
             if (destroyed)
                 return;
             if (res?.error || res?.ok === false) {
+                optFeedbackState = {...optFeedbackState, tracking: false};
                 showFeedback(res?.error || `Failed to run ${action}`, true);
             } else {
                 if (res?.sys_metrics)
                     hwSnap = res;
                 renderHw();
-                showFeedback(res?.last_action_note || fallbackMsg, false);
+                const derived = deriveOptFeedback ? deriveOptFeedback(res, optFeedbackState) : null;
+                if (derived)
+                    optFeedbackState = derived.nextState;
+                if (derived?.feedback) {
+                    showFeedback(derived.feedback.text, derived.feedback.isErr);
+                } else {
+                    const immediateErr = Boolean(res?.faults?.optimize) || res?.last_action_ok === false;
+                    showFeedback(res?.faults?.optimize || res?.last_action_note || fallbackMsg, immediateErr);
+                }
             }
         } catch (e) {
+            optFeedbackState = {...optFeedbackState, tracking: false};
             if (!destroyed)
                 showFeedback(e?.message || `Failed to run ${action}`, true);
         } finally {
@@ -311,7 +385,7 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
     resetBtn.connect('clicked', () => runOptimize('reset', 'Restored default kernel tuning.'));
 
     // -------------------------------------------------------------------------
-    // Render Functions (pure in-place updates!)
+    // Render Functions (zero-waste in-place updates!)
     // -------------------------------------------------------------------------
     function renderUpdater() {
         const d = updSnap?.disk_after || updSnap?.disk_before;
@@ -321,65 +395,55 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
         if (rTot > 0 && Number.isFinite(rUsed)) {
             const pct = Math.min(100, Math.max(0, (rUsed / rTot) * 100));
             const lv = pctLevel(pct, 80, 92);
-            diskRing.ring.style_class = `ac-ring ac-ring-md ac-level-${lv}`;
-            diskRing.stack.style_class = `ac-ring-stack ac-ring-md-stack ac-level-${lv}`;
+            setClass(diskRing.ring, `ac-ring ac-ring-md ac-level-${lv}`);
+            setClass(diskRing.stack, `ac-ring-stack ac-ring-md-stack ac-level-${lv}`);
             diskRing.ring.setValue(pct);
             const pctStr = `${Math.round(pct)}%`;
-            diskRing.pctLabel.text = pctStr;
-            diskRing.pctLabel.style_class = pctStr.length >= 4 ? 'ac-ring-pct ac-ring-pct-wide' : 'ac-ring-pct';
-            diskFreeLbl.text = `${fmtBytes(rAvail)} free`;
-            diskSubLbl.text = `${fmtBytes(rUsed)} of ${fmtBytes(rTot)} used`;
+            setText(diskRing.pctLabel, pctStr);
+            setClass(diskRing.pctLabel, pctStr.length >= 4 ? 'ac-ring-pct ac-ring-pct-wide' : 'ac-ring-pct');
+            setText(diskFreeLbl, `${fmtBytes(rAvail)} free`);
+            setText(diskSubLbl, `${fmtBytes(rUsed)} of ${fmtBytes(rTot)} used`);
         }
 
         const bTot = num(d?.boot_total_bytes);
         const bUsed = num(d?.boot_used_bytes);
         if (bTot > 0 && Number.isFinite(bUsed)) {
             const bPct = Math.min(100, Math.max(0, (bUsed / bTot) * 100));
-            bootBar.style_class = `ac-bar ac-level-${pctLevel(bPct, 75, 88)}`;
+            setClass(bootBar, `ac-bar ac-level-${pctLevel(bPct, 75, 88)}`);
             bootBar.setValue(bPct);
-            bootVal.text = `${fmtBytes(bUsed)} / ${fmtBytes(bTot)}`;
+            setText(bootVal, `${fmtBytes(bUsed)} / ${fmtBytes(bTot)}`);
         }
 
-        const byId = new Map();
-        for (const r of (updSnap?.results || updSnap?.tasks || []))
-            byId.set(r.id, r);
-
-        let totalEst = 0;
-        let deepEst = 0;
+        const cleanView = reduceCleanupPresentation(updSnap, updLoading, updError);
+        setText(cleanTotalLbl, cleanView.totalText);
         for (const spec of CLEAN_ROWS) {
             const entry = cleanRowMap.get(spec.id);
-            const r = byId.get(spec.id);
-            if (!r) {
-                entry.detLbl.text = 'Waiting for check…';
-                setChip(entry.chip, '—', 'idle');
+            const info = cleanView.rows.get(spec.id);
+            if (!entry || !info)
                 continue;
-            }
-            const est = Number(r.estimated_reclaim_bytes || 0);
-            const rec = Number(r.reclaimed_bytes || 0);
-            const bytes = est > 0 ? est : rec;
-            totalEst += est;
-            if (spec.id === 'clean-deep')
-                deepEst = est;
-
-            const note = r.error ? clip(r.error, 64)
-                : (r.notes?.[0] ? clip(r.notes[0].replace(/^\[dry-run\]\s*/i, ''), 64) : 'Clean');
-            entry.detLbl.text = note;
-
-            if (r.status === 'FAILED') {
-                setChip(entry.chip, 'Failed', 'bad');
-            } else if (bytes > 0) {
-                const lv = bytes >= 1024 * 1024 * 1024 ? 'warn' : 'ok';
-                setChip(entry.chip, fmtBytes(bytes), lv);
-            } else {
-                setChip(entry.chip, 'Clean', 'ok');
-            }
+            setText(entry.detLbl, info.detail);
+            setText(entry.fullDetLbl, info.fullDetail);
+            setVisible(entry.detailBox, entry.isExpanded() && info.fullDetail.length > 0);
+            setChip(entry.chip, info.chipText, info.chipLevel);
         }
-
-        cleanTotalLbl.text = totalEst > 0 ? `${fmtBytes(totalEst)} ready to free` : 'Already clean';
-        deepConfirmText.text = deepEst > 0
-            ? `Frees ~${fmtBytes(deepEst)} of stale build dirs & merged git worktrees.`
-            : 'Removes stale dev build dirs and verified merged git worktrees.';
+        setText(safeConfirm.text, cleanView.tiers.safe.summary);
+        setText(deepConfirm.text, cleanView.tiers.deep.summary);
+        setText(aggrNote, cleanView.tiers.aggressive.summary);
     }
+
+    syncKernelDrawer = snap => {
+        const m = snap?.sys_metrics;
+        if (!m)
+            return;
+        const pCpu = num(m.psi_cpu_some_avg10) || 0;
+        const pMem = num(m.psi_mem_some_avg10) || 0;
+        const pIo = num(m.psi_io_some_avg10) || 0;
+        setText(psiVal, `CPU ${pCpu.toFixed(1)}% · Mem ${pMem.toFixed(1)}% · Disk ${pIo.toFixed(1)}%`);
+        setText(swapVal, `Swappiness ${m.swappiness ?? '—'} · Cache ${m.vfs_cache_pressure ?? '—'}`);
+        const scheds = (m.nvme_schedulers || []).map(s => `${s.device}: ${s.scheduler}`).join(', ');
+        setText(nvmeVal, scheds || 'none');
+        setText(thpVal, `THP ${m.thp_mode || 'madvise'}`);
+    };
 
     function renderHw() {
         const m = hwSnap?.sys_metrics;
@@ -390,10 +454,10 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
             const mUsed = num(m.mem_used_mib);
             if (mTot > 0 && Number.isFinite(mUsed)) {
                 const pct = Math.min(100, Math.max(0, (mUsed / mTot) * 100));
-                ramBar.style_class = `ac-bar ac-level-${pctLevel(pct, 82, 93)}`;
+                setClass(ramBar, `ac-bar ac-level-${pctLevel(pct, 82, 93)}`);
                 ramBar.setValue(pct);
                 const sw = num(m.swap_used_mib) || 0;
-                ramVal.text = `${fmtGiB(mUsed)} / ${fmtGiB(mTot)}${sw > 0 ? ` · ${fmtGiB(sw)} swap` : ''}`;
+                setText(ramVal, `${fmtGiB(mUsed)} / ${fmtGiB(mTot)}${sw > 0 ? ` · ${fmtGiB(sw)} swap` : ''}`);
             }
 
             const pCpu = num(m.psi_cpu_some_avg10) || 0;
@@ -401,74 +465,70 @@ export function createOptimizeTab({runHwCmd, launchUpdaterTerminal, scheduleFit}
             const pIo = num(m.psi_io_some_avg10) || 0;
             const peak = Math.max(pCpu, pMem, pIo);
             if (peak >= 20) {
-                healthTag.text = 'High Load';
-                healthTag.style_class = 'ac-tag ac-level-bad';
+                setText(healthTag, 'High Load');
+                setClass(healthTag, 'ac-tag ac-level-bad');
             } else if (peak >= 5) {
-                healthTag.text = 'Busy';
-                healthTag.style_class = 'ac-tag ac-level-warn';
+                setText(healthTag, 'Busy');
+                setClass(healthTag, 'ac-tag ac-level-warn');
             } else {
-                healthTag.text = 'System Smooth';
-                healthTag.style_class = 'ac-tag ac-level-ok';
+                setText(healthTag, 'System Smooth');
+                setClass(healthTag, 'ac-tag ac-level-ok');
             }
 
-            psiVal.text = `CPU ${pCpu.toFixed(1)}% · Mem ${pMem.toFixed(1)}% · Disk ${pIo.toFixed(1)}%`;
-            swapVal.text = `Swappiness ${m.swappiness ?? '—'} · Cache ${m.vfs_cache_pressure ?? '—'}`;
-            const scheds = (m.nvme_schedulers || []).map(s => `${s.device}: ${s.scheduler}`).join(', ');
-            nvmeVal.text = scheds || 'none';
-            thpVal.text = `THP ${m.thp_mode || 'madvise'}`;
+            if (kernelDrawer.isOpen())
+                syncKernelDrawer(hwSnap);
 
             const isOpt = Boolean(m.speed_optimized);
             setChip(speedChip, isOpt ? 'Active' : 'Off', isOpt ? 'ok' : 'idle');
-            toggleSpeedBtn.label = isOpt ? 'Restore Defaults' : 'Enable Speed Tuning';
-            toggleSpeedBtn.style_class = isOpt ? 'ac-button' : 'ac-button ac-button-accent';
+            setLabel(toggleSpeedBtn, isOpt ? 'Restore Defaults' : 'Enable Speed Tuning');
+            setClass(toggleSpeedBtn, isOpt ? 'ac-button' : 'ac-button ac-button-accent');
         }
         setButtonsEnabled(canAct);
     }
 
-    function updateUpdaterSnapshot(snap) {
+    function updateUpdaterSnapshot(snap, loading = false, errorMsg = null) {
         updSnap = snap;
+        updLoading = Boolean(loading);
+        updError = errorMsg || null;
         renderUpdater();
     }
 
     function updateHwSnapshot(snap) {
         hwSnap = snap;
         renderHw();
+        if (deriveOptFeedback && snap) {
+            const {feedback, nextState} = deriveOptFeedback(snap, optFeedbackState);
+            optFeedbackState = nextState;
+            if (feedback)
+                showFeedback(feedback.text, feedback.isErr);
+        }
     }
 
-    function getBadgeLevel(uSnap, hSnap) {
-        let lv = 'ok';
-        const d = uSnap?.disk_after || uSnap?.disk_before;
-        const rTot = num(d?.root_total_bytes);
-        const rUsed = num(d?.root_used_bytes);
-        if (rTot > 0 && Number.isFinite(rUsed))
-            lv = maxLevel(lv, pctLevel((rUsed / rTot) * 100, 82, 92));
+    const getUpdaterBadgeLevel = uSnap => computeOptimizeUpdaterBadgeLevel(uSnap);
 
-        const est = (uSnap?.results || [])
-            .filter(r => typeof r.layer === 'string' && r.layer.startsWith('cleanup-'))
-            .reduce((acc, r) => acc + Number(r.estimated_reclaim_bytes || 0), 0);
-        if (est >= 5 * 1024 * 1024 * 1024)
-            lv = maxLevel(lv, 'warn');
-
+    function getHwBadgeLevel(hSnap) {
         const m = hSnap?.sys_metrics;
-        if (m) {
-            const peak = Math.max(
-                num(m.psi_cpu_some_avg10) || 0,
-                num(m.psi_mem_some_avg10) || 0,
-                num(m.psi_io_some_avg10) || 0
-            );
-            if (peak >= 20)
-                lv = maxLevel(lv, 'bad');
-            else if (peak >= 5)
-                lv = maxLevel(lv, 'warn');
-        }
-        return lv;
+        if (!m)
+            return 'idle';
+        const peak = Math.max(
+            num(m.psi_cpu_some_avg10) || 0,
+            num(m.psi_mem_some_avg10) || 0,
+            num(m.psi_io_some_avg10) || 0
+        );
+        if (peak >= 20)
+            return 'bad';
+        if (peak >= 5 || Boolean(hSnap?.faults?.optimize) || (hSnap?.last_action_domain === 'optimize' && hSnap?.last_action_ok === false))
+            return 'warn';
+        return 'ok';
     }
 
     return {
         actor: page,
         updateUpdaterSnapshot,
         updateHwSnapshot,
-        getBadgeLevel,
+        getUpdaterBadgeLevel,
+        getHwBadgeLevel,
+        getBadgeLevel: (uSnap, hSnap) => maxLevel(getUpdaterBadgeLevel(uSnap), getHwBadgeLevel(hSnap)),
         destroy() {
             destroyed = true;
             if (feedbackTimerId) {

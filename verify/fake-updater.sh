@@ -7,6 +7,16 @@ printf 'start %s\n' "$*" >> "$SC/updater-runs.log"
 scen=$(cat "$SC/current" 2>/dev/null || echo healthy)
 delay=$(cat "$SC/delay" 2>/dev/null || echo 0.15)
 
+if [ "$scen" = "locked" ]; then
+    sleep "$delay"
+    exit 3
+fi
+
+if [ "$scen" = "empty" ]; then
+    sleep "$delay"
+    exit 0
+fi
+
 if [ "$scen" = "garbage" ]; then
     sleep "$delay"
     printf 'not valid json {{{ broken\n'

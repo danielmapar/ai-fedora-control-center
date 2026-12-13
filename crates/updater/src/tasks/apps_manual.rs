@@ -1,12 +1,13 @@
 use crate::ctx::{RunContext, assert_exec, snip};
 use crate::model::{
-    KITTY_VERSION_URL, POSTMAN_CHANGELOG_URL, SIGNAL_APPIMAGE_GPG_FPR, SIGNAL_DESKTOP_BASE,
-    SIGNAL_FEED_URL, Status, TaskResult, ver_cmp,
+    GITHUB_DOWNLOAD_HOSTS, KITTY_VERSION_URL, POSTMAN_CHANGELOG_URL, SIGNAL_ALLOWED_HOSTS,
+    SIGNAL_APPIMAGE_GPG_FPR, SIGNAL_DESKTOP_BASE, SIGNAL_FEED_URL, Status, TaskResult, ver_cmp,
 };
+use crate::paths::TAR_BIN;
 use crate::sys::{
     atomic_replace_file, atomic_swap_dir, atomic_symlink, cleanup_owned_staging_dir,
-    file_sha256_hex, file_sha512_b64, gpg_verify_isolated, io_join, is_process_running,
-    parse_simple_yaml_manifest, tmp_tag,
+    file_sha256_hex, file_sha512_b64, gpg_verify_isolated, is_process_running,
+    parse_simple_yaml_manifest, tmp_tag, write_private_atomic,
 };
 use regex::Regex;
 use std::fs;
@@ -27,10 +28,7 @@ fn cached_file_sha512_b64(ctx: &RunContext, path: &Path) -> std::io::Result<Stri
     }
     let hash = file_sha512_b64(path)?;
     if ctx.args.stream || !ctx.dry_run {
-        if let Some(p) = cache_path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        let _ = fs::write(&cache_path, format!("{key}\t{hash}\n"));
+        let _ = write_private_atomic(&cache_path, format!("{key}\t{hash}\n").as_bytes());
     }
     Ok(hash)
 }
@@ -47,16 +45,23 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
         .with_note("not installed");
     }
 
-    // Fetch latest-linux.yml AND resolve (ino,mtime,size)-cached SHA-512 concurrently!
-    let (man_res, sha_res) = io_join(
-        || ctx.http.get_text(SIGNAL_FEED_URL, 20),
+    let (man_res, sha_res) = ctx.io_join(
+        || {
+            ctx.http
+                .get_text_with_hosts(SIGNAL_FEED_URL, 20, Some(SIGNAL_ALLOWED_HOSTS))
+        },
         || cached_file_sha512_b64(ctx, &appimage),
     );
     let man_text = match man_res {
         Ok(t) => t,
         Err(e) => {
-            return TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Failed)
-                .with_error(e);
+            return TaskResult::new(
+                "signal",
+                "apps-manual",
+                "Signal Desktop (AppImage)",
+                Status::Failed,
+            )
+            .with_error(e);
         }
     };
     let manifest = parse_simple_yaml_manifest(&man_text);
@@ -64,8 +69,13 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
     let expected_sha512 = manifest.fields.get("sha512").cloned().unwrap_or_default();
     let rel_path = manifest.fields.get("path").cloned().unwrap_or_default();
     if latest_ver.is_empty() || expected_sha512.is_empty() || rel_path.is_empty() {
-        return TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Failed)
-            .with_error("Incomplete Signal Desktop latest-linux.yml manifest");
+        return TaskResult::new(
+            "signal",
+            "apps-manual",
+            "Signal Desktop (AppImage)",
+            Status::Failed,
+        )
+        .with_error("Incomplete Signal Desktop latest-linux.yml manifest");
     }
 
     let ver_file = ctx.hp.messaging_setup.join("signal-version.txt");
@@ -77,9 +87,14 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
     let local_sha512 = match sha_res {
         Ok(h) => h,
         Err(e) => {
-            return TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Failed)
-                .with_before_after(&local_ver, &local_ver)
-                .with_error(e.to_string());
+            return TaskResult::new(
+                "signal",
+                "apps-manual",
+                "Signal Desktop (AppImage)",
+                Status::Failed,
+            )
+            .with_before_after(&local_ver, &local_ver)
+            .with_error(e.to_string());
         }
     };
 
@@ -87,24 +102,40 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
         if !ctx.dry_run && ctx.hp.messaging_setup.is_dir() {
             let _ = fs::write(&ver_file, format!("{latest_ver}\n"));
         }
-        return TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::UpToDate)
-            .with_before_after(&latest_ver, &latest_ver)
-            .with_note("SHA-512 matches updates.signal.org");
+        return TaskResult::new(
+            "signal",
+            "apps-manual",
+            "Signal Desktop (AppImage)",
+            Status::UpToDate,
+        )
+        .with_before_after(&latest_ver, &latest_ver)
+        .with_note("SHA-512 matches updates.signal.org");
     }
     if ctx.dry_run {
-        return TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Available)
-            .with_before_after(&local_ver, &latest_ver)
-            .with_note(format!(
-                "Would download {rel_path} with SHA-512 + GPG verification"
-            ));
+        return TaskResult::new(
+            "signal",
+            "apps-manual",
+            "Signal Desktop (AppImage)",
+            Status::Available,
+        )
+        .with_before_after(&local_ver, &latest_ver)
+        .with_note(format!(
+            "Would download {rel_path} with SHA-512 + GPG verification"
+        ));
     }
     if is_process_running("signal-desktop") && !ctx.args.force_gui_replace {
         ctx.add_notice(format!(
             "Signal Desktop {local_ver} -> {latest_ver} deferred because GUI is running."
         ));
-        return TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Deferred)
-            .with_before_after(&local_ver, &latest_ver)
-            .with_note("Signal Desktop is running");
+        return TaskResult::new(
+            "signal",
+            "apps-manual",
+            "Signal Desktop (AppImage)",
+            Status::Deferred,
+        )
+        .with_before_after(&local_ver, &latest_ver)
+        .with_defer_reason("application_running")
+        .with_note("Signal Desktop is running");
     }
 
     let res = (|| -> Result<(), String> {
@@ -124,7 +155,7 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
             .find(|f| f.get("url").map(String::as_str) == Some(rel_path.as_str()))
             .and_then(|f| f.get("size"))
             .and_then(|s| s.parse::<u64>().ok());
-        ctx.http.download_verified(
+        ctx.http.download_verified_with_hosts(
             &format!("{SIGNAL_DESKTOP_BASE}/{rel_path}"),
             &img_tmp,
             None,
@@ -133,8 +164,9 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
             exp_size,
             true,
             300,
+            Some(SIGNAL_ALLOWED_HOSTS),
         )?;
-        ctx.http.download_verified(
+        ctx.http.download_verified_with_hosts(
             &format!("{SIGNAL_DESKTOP_BASE}/{rel_path}.gpg"),
             &sig_tmp,
             None,
@@ -143,6 +175,7 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
             None,
             false,
             30,
+            Some(SIGNAL_ALLOWED_HOSTS),
         )?;
         let kr = ctx.hp.messaging_setup.join("signal-appimage.gpg");
         gpg_verify_isolated(
@@ -150,6 +183,7 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
             &sig_tmp,
             &img_tmp,
             kr.is_file().then_some(kr.as_path()),
+            None,
             None,
             SIGNAL_APPIMAGE_GPG_FPR,
             &ctx.env,
@@ -167,12 +201,22 @@ pub fn task_signal_desktop(ctx: &RunContext) -> TaskResult {
         Ok(())
     })();
     match res {
-        Ok(()) => TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Updated)
-            .with_before_after(&local_ver, &latest_ver)
-            .with_note("SHA-512 + GPG verified"),
-        Err(e) => TaskResult::new("signal", "apps-manual", "Signal Desktop (AppImage)", Status::Failed)
-            .with_before_after(&local_ver, &local_ver)
-            .with_error(e),
+        Ok(()) => TaskResult::new(
+            "signal",
+            "apps-manual",
+            "Signal Desktop (AppImage)",
+            Status::Updated,
+        )
+        .with_before_after(&local_ver, &latest_ver)
+        .with_note("SHA-512 + GPG verified"),
+        Err(e) => TaskResult::new(
+            "signal",
+            "apps-manual",
+            "Signal Desktop (AppImage)",
+            Status::Failed,
+        )
+        .with_before_after(&local_ver, &local_ver)
+        .with_error(e),
     }
 }
 
@@ -229,18 +273,13 @@ pub fn task_postman(ctx: &RunContext) -> TaskResult {
         ));
         return TaskResult::new("postman", "apps-manual", "Postman", Status::Deferred)
             .with_before_after(&installed, &latest)
+            .with_defer_reason("application_running")
             .with_note("Postman is running");
     }
 
     let tag = tmp_tag();
-    let stage_parent = ctx
-        .hp
-        .local_opt
-        .join(format!(".upd-Postman.stage.{tag}"));
-    let staged_target = ctx
-        .hp
-        .local_opt
-        .join(format!(".upd-Postman.new.{tag}"));
+    let stage_parent = ctx.hp.local_opt.join(format!(".upd-Postman.stage.{tag}"));
+    let staged_target = ctx.hp.local_opt.join(format!(".upd-Postman.new.{tag}"));
 
     let res = (|| -> Result<(), String> {
         let asset = top
@@ -277,18 +316,28 @@ pub fn task_postman(ctx: &RunContext) -> TaskResult {
             &staged_target,
             &ctx.hp.postman_opt,
             Some(move |d: &Path| {
-                let p = d.join("app").join("resources").join("app").join("package.json");
+                let p = d
+                    .join("app")
+                    .join("resources")
+                    .join("app")
+                    .join("package.json");
                 let raw = fs::read_to_string(&p).map_err(|e| e.to_string())?;
-                let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                let val: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 let got = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
                 if got != exp_ver {
-                    return Err(format!("Version check failed: got {got}, expected {exp_ver}"));
+                    return Err(format!(
+                        "Version check failed: got {got}, expected {exp_ver}"
+                    ));
                 }
                 Ok(())
             }),
         )?;
-        atomic_symlink(&ctx.hp.postman_opt.join("Postman"), &ctx.hp.local_bin.join("postman"))
-            .map_err(|e| e.to_string())?;
+        atomic_symlink(
+            &ctx.hp.postman_opt.join("Postman"),
+            &ctx.hp.local_bin.join("postman"),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     })();
     let _ = cleanup_owned_staging_dir(&stage_parent);
@@ -309,8 +358,9 @@ pub fn task_kitty(ctx: &RunContext) -> TaskResult {
             .with_note("not installed");
     }
     let kitty_s = kitty_bin.to_string_lossy().to_string();
-    static KITTY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"kitty\s+(\d+\.\d+\.\d+)").unwrap());
-    let (cur_p, latest_res) = io_join(
+    static KITTY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"kitty\s+(\d+\.\d+\.\d+)").unwrap());
+    let (cur_p, latest_res) = ctx.io_join(
         || ctx.run(&[&kitty_s, "--version"], 15.0),
         || ctx.http.get_text(KITTY_VERSION_URL, 20),
     );
@@ -336,10 +386,14 @@ pub fn task_kitty(ctx: &RunContext) -> TaskResult {
     }
 
     let asset_name = format!("kitty-{latest}-x86_64.txz");
-    let txz_url = format!("https://github.com/kovidgoyal/kitty/releases/download/v{latest}/{asset_name}");
-    let sha256 = ctx
-        .http
-        .github_release_asset_sha256("kovidgoyal", "kitty", &format!("v{latest}"), &asset_name);
+    let txz_url =
+        format!("https://github.com/kovidgoyal/kitty/releases/download/v{latest}/{asset_name}");
+    let sha256 = ctx.http.github_release_asset_sha256(
+        "kovidgoyal",
+        "kitty",
+        &format!("v{latest}"),
+        &asset_name,
+    );
     let staged = ctx
         .hp
         .kitty_app
@@ -353,20 +407,22 @@ pub fn task_kitty(ctx: &RunContext) -> TaskResult {
             .tempdir()
             .map_err(|e| e.to_string())?;
         let tpath = tmp.path().join(&asset_name);
-        ctx.http.download_verified(
+        // AC-SEC-3: require mandatory SHA-256 digest and constrain GitHub download hosts!
+        ctx.http.download_verified_with_hosts(
             &txz_url,
             &tpath,
             sha256.as_deref(),
             None,
             None,
             None,
-            false,
+            true,
             300,
+            Some(GITHUB_DOWNLOAD_HOSTS),
         )?;
         fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
         let tp_s = tpath.to_string_lossy().to_string();
         let st_s = staged.to_string_lossy().to_string();
-        let ex = ctx.run(&["tar", "-xJf", &tp_s, "-C", &st_s], 180.0);
+        let ex = ctx.run(&[TAR_BIN, "-xJf", &tp_s, "-C", &st_s], 180.0);
         if ex.code != 0 {
             return Err(format!("tar -xJf kitty failed: {}", snip(&ex.stderr, 180)));
         }
@@ -375,10 +431,16 @@ pub fn task_kitty(ctx: &RunContext) -> TaskResult {
             &ctx.hp.kitty_app,
             Some(|d: &Path| assert_exec(&d.join("bin").join("kitty"), &["--version"], ctx)),
         )?;
-        atomic_symlink(&ctx.hp.kitty_app.join("bin").join("kitty"), &ctx.hp.local_bin.join("kitty"))
-            .map_err(|e| e.to_string())?;
-        atomic_symlink(&ctx.hp.kitty_app.join("bin").join("kitten"), &ctx.hp.local_bin.join("kitten"))
-            .map_err(|e| e.to_string())?;
+        atomic_symlink(
+            &ctx.hp.kitty_app.join("bin").join("kitty"),
+            &ctx.hp.local_bin.join("kitty"),
+        )
+        .map_err(|e| e.to_string())?;
+        atomic_symlink(
+            &ctx.hp.kitty_app.join("bin").join("kitten"),
+            &ctx.hp.local_bin.join("kitten"),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     })();
     let _ = cleanup_owned_staging_dir(&staged);

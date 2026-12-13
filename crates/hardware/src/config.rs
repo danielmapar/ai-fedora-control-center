@@ -1,8 +1,9 @@
 //! Atomic JSON configuration persistence for `ai-controld`.
 
+use crate::hardware::sysfs::write_private_atomic;
 use crate::protocol::DaemonConfig;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,40 +88,8 @@ impl ConfigStore {
     }
 
     fn save_inner(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create_dir_all {} failed: {e}", parent.display()))?;
-        }
         let json = serde_json::to_string_pretty(&self.data)
             .map_err(|e| format!("serialize config failed: {e}"))?;
-        let tmp = PathBuf::from(format!("{}.tmp.{}", self.path.display(), std::process::id()));
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| format!("open {} failed: {e}", tmp.display()))?;
-        f.write_all(json.as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| format!("write {} failed: {e}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!(
-                "rename {} -> {} failed: {e}",
-                tmp.display(),
-                self.path.display()
-            )
-        })?;
-        // Best-effort parent directory fsync for crash-safe atomic rename.
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(dir) = fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        write_private_atomic(&self.path, json.as_bytes())
     }
 }

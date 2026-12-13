@@ -19,8 +19,11 @@ def make_task(
     reclaimed=0,
     notes=None,
     error=None,
+    item_count=None,
+    skipped_count=None,
+    failed_count=None,
 ):
-    return {
+    obj = {
         "id": tid,
         "layer": layer,
         "name": name,
@@ -34,6 +37,13 @@ def make_task(
         "notes": notes or [],
         "error": error,
     }
+    if item_count is not None:
+        obj["item_count"] = item_count
+    if skipped_count is not None:
+        obj["skipped_count"] = skipped_count
+    if failed_count is not None:
+        obj["failed_count"] = failed_count
+    return obj
 
 
 def make_disk(used_gib=680, total_gib=1860, boot_used_mib=380, boot_total_mib=973):
@@ -144,13 +154,107 @@ def base_tasks():
     ]
 
 
-def wrap_report(results, pending=None, reboot=False, disk=None):
+def build_cleanup_tier_plan(results, podman_tiers=None):
+    by_id = {r["id"]: r for r in results}
+    ok_statuses = {"UP_TO_DATE", "UPDATED", "AVAILABLE", "CLEANED", "OK", "CLEAN"}
+    podman_ok = "clean-podman" in by_id and by_id["clean-podman"].get("status") in ok_statuses
+
+    def sum_non_podman(ids):
+        return sum(
+            int(by_id[i].get("estimated_reclaim_bytes", 0))
+            for i in ids
+            if i != "clean-podman" and i in by_id and by_id[i].get("status") in ok_statuses
+        )
+
+    def podman_est(tier_key):
+        if not podman_ok:
+            return 0
+        if podman_tiers and tier_key in podman_tiers:
+            return int(podman_tiers[tier_key])
+        return int(by_id["clean-podman"].get("estimated_reclaim_bytes", 0))
+
+    safe_ids = ["clean-system", "clean-podman", "clean-versions", "clean-safe-caches"]
+    deep_ids = safe_ids + ["clean-deep"]
+    aggr_ids = deep_ids + ["clean-aggressive"]
+    aggr_scanned = "clean-aggressive" in by_id and by_id["clean-aggressive"].get("status") in ok_statuses
+    safe_unscanned = [i for i in safe_ids if i not in by_id or by_id[i].get("status") not in ok_statuses]
+    deep_unscanned = [i for i in deep_ids if i not in by_id or by_id[i].get("status") not in ok_statuses]
+    # R15-13: Match exact production Rust `build_cleanup_tier_plan()` unscanned category labels
+    # and full production `tier_scope_items()` strings so 768p E2E validates full-length production text!
+    aggr_unscanned = list(deep_unscanned)
+    if not aggr_scanned:
+        aggr_unscanned.extend([
+            "Downloads installers (>30d)",
+            "Superseded kernels (keeps 2 newest incl. active + rescue)",
+            "Migration scratch",
+        ])
+    return {
+        "safe": {
+            "tier": "safe",
+            "task_ids": safe_ids,
+            "estimated_reclaim_bytes": sum_non_podman(safe_ids) + podman_est("safe_est_bytes"),
+            "unknown_size_items": 0,
+            "estimate_complete": len(safe_unscanned) == 0,
+            "unscanned_categories": safe_unscanned,
+            "scope_items": [
+                "Trash (files & info)",
+                "Browser, Electron & app caches",
+                "Aged /var/tmp scratch (>7d) & merged temp worktrees",
+                "System DNF5 caches, systemd journal (<=500M/14d), aged system core dumps (>=7d), unused Flatpaks & TRIM",
+                "Stopped/created ephemeral Podman containers, dangling layers & unused anonymous volumes",
+                "Superseded Claude, AWS CLI & uv Python versions",
+            ],
+        },
+        "deep": {
+            "tier": "deep",
+            "task_ids": deep_ids,
+            "estimated_reclaim_bytes": sum_non_podman(deep_ids) + podman_est("deep_est_bytes"),
+            "unknown_size_items": 0,
+            "estimate_complete": len(deep_unscanned) == 0,
+            "unscanned_categories": deep_unscanned,
+            "scope_items": [
+                "Everything in Safe Clean (Trash, caches, systemd journal <=500M/14d, aged system core dumps >=7d, aged /var/tmp scratch & merged temp worktrees, unused Flatpaks, TRIM, stopped/created ephemeral Podman containers & anonymous volumes, old tool versions)",
+                "Unused CI/aged tagged Podman images & dangling layers",
+                "Stale Workspace Rust target/, Cargo/Gradle caches, home/build scratch, verified clean+merged ephemeral Git worktrees & conditional root Btrfs balance",
+            ],
+        },
+        "aggressive": {
+            "tier": "aggressive",
+            "task_ids": aggr_ids,
+            "estimated_reclaim_bytes": sum_non_podman(aggr_ids) + podman_est("aggressive_est_bytes"),
+            "unknown_size_items": 0,
+            "estimate_complete": aggr_scanned and len(deep_unscanned) == 0,
+            "unscanned_categories": aggr_unscanned,
+            "scope_items": [
+                "Everything in Safe & Deep Clean (Trash, caches, systemd journal <=500M/14d, aged system core dumps >=7d, aged /var/tmp & home/build scratch, unused Flatpaks, TRIM, stopped/created ephemeral Podman containers & anonymous volumes, old tool versions, dev builds, merged Git worktrees & conditional root Btrfs balance)",
+                "All unused Podman images (any age; podman image prune -af; protected container images kept)",
+                "Downloads installers older than 30 days (.rpm, .deb, .AppImage, .iso)",
+                "Old Linux kernels (keeps 2 newest incl. active + rescue)",
+                "Hidden lab-rust-migration scratch dirs (evidence preserved)",
+            ],
+        },
+    }
+
+
+def wrap_report(
+    results,
+    pending=None,
+    reboot=False,
+    disk=None,
+    repos_total=26,
+    repos_behind=0,
+    repos_skipped=0,
+    repos_failed=0,
+    podman_tiers=None,
+):
     now = time.time()
     counts = {}
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     d = disk or make_disk()
-    return {
+    pend = list(pending or [])
+    req_ids = [r["id"] for r in results] + [p for p in pend if p not in {r["id"] for r in results}]
+    rep = {
         "schema_version": 1,
         "script_version": "2.2.0",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -160,7 +264,14 @@ def wrap_report(results, pending=None, reboot=False, disk=None):
         "kernel_running": "7.3.8-300.fc45.x86_64",
         "mode": "dry-run",
         "cleanup_tier": "deep",
-        "pending": pending or [],
+        "is_subset_run": False,
+        "requested_task_ids": req_ids,
+        "repos_total": repos_total,
+        "repos_behind": repos_behind,
+        "repos_skipped": repos_skipped,
+        "repos_failed": repos_failed,
+        "cleanup_tier_plan": build_cleanup_tier_plan(results, podman_tiers=podman_tiers),
+        "pending": pend,
         "reboot_required": reboot,
         "reboot_reasons": ["Kernel 7.3.9-300.fc45 installed; running 7.3.8-300.fc45"] if reboot else [],
         "services_to_restart": [],
@@ -173,6 +284,9 @@ def wrap_report(results, pending=None, reboot=False, disk=None):
         "net_boot_reclaimed_bytes": 0,
         "results": results,
     }
+    if podman_tiers is not None:
+        rep["podman_tier_breakdown"] = dict(podman_tiers)
+    return rep
 
 
 def main():
@@ -202,8 +316,9 @@ def main():
         status="AVAILABLE",
         before="26 repos",
         after="2 behind",
+        item_count=2,
         notes=[
-            "24 synced · 2 behind origin (1 dirty skipped)",
+            "24 synced · 2 behind origin",
             "sigtunnel/infrastructure: 3 commits behind origin/dev",
             "ai-fedora-control-center: clean & synced",
         ],
@@ -216,10 +331,54 @@ def main():
     by_id["clean-podman"].update(
         status="AVAILABLE",
         estimated_reclaim_bytes=int(6.8 * GIB),
-        notes=["19 dangling layers & builder cache: 6.8 GiB"],
+        notes=["19 dangling layers & stale CI images: 6.8 GiB"],
     )
-    updates_rep = wrap_report(upd_tasks, disk=make_disk(used_gib=1180, total_gib=1860))
+    # R14-12: Production-equivalent distinct per-tier Podman breakdown (Safe 1.2 GiB -> Deep 6.8 GiB -> Aggressive 10.4 GiB)
+    upd_podman_tiers = {
+        "safe_est_bytes": int(1.2 * GIB),
+        "deep_est_bytes": int(6.8 * GIB),
+        "aggressive_est_bytes": int(10.4 * GIB),
+    }
+    updates_rep = wrap_report(
+        upd_tasks,
+        disk=make_disk(used_gib=1180, total_gib=1860),
+        repos_total=26,
+        repos_behind=2,
+        podman_tiers=upd_podman_tiers,
+    )
     (out / "updates-dirty.json").write_text(json.dumps(updates_rep) + "\n")
+
+    # 3b. R2-12: Partial skipped repos (1 updated + 3 skipped)
+    partial_tasks = base_tasks()
+    p_by_id = {t["id"]: t for t in partial_tasks}
+    p_by_id["git-repos"].update(
+        status="UPDATED",
+        before="4 repos",
+        after="1 updated",
+        item_count=1,
+        skipped_count=3,
+        notes=[
+            "repo-a: fast-forwarded",
+            "repo-b: skipped (dirty tree)",
+            "repo-c: skipped (dirty tree)",
+            "repo-d: skipped (detached HEAD)",
+        ],
+    )
+    (out / "partial-skipped-repos.json").write_text(
+        json.dumps(wrap_report(partial_tasks, repos_total=4, repos_behind=0, repos_skipped=3)) + "\n"
+    )
+
+    # 3c. R2-12: Zero-byte AVAILABLE cleanup (anonymous volume, unknown size)
+    zero_clean_tasks = base_tasks()
+    z_by_id = {t["id"]: t for t in zero_clean_tasks}
+    for cid in ("clean-system", "clean-versions", "clean-safe-caches", "clean-deep"):
+        z_by_id[cid].update(status="UP_TO_DATE", estimated_reclaim_bytes=0, notes=["No cached files"])
+    z_by_id["clean-podman"].update(
+        status="AVAILABLE",
+        estimated_reclaim_bytes=0,
+        notes=["1 unused anonymous volume ready to prune"],
+    )
+    (out / "zero-byte-cleanup.json").write_text(json.dumps(wrap_report(zero_clean_tasks)) + "\n")
 
     # 4. Reboot required scenario
     reb_tasks = base_tasks()
@@ -231,6 +390,20 @@ def main():
     fail_tasks[0]["status"] = "FAILED"
     fail_tasks[0]["error"] = "dnf5 metadata mirror timeout"
     (out / "failed.json").write_text(json.dumps(wrap_report(fail_tasks)) + "\n")
+
+    # 5b. Skipped check scenario (must say Check incomplete, never All up to date)
+    skip_tasks = base_tasks()
+    skip_tasks[4]["status"] = "SKIPPED"
+    skip_tasks[4]["notes"] = ["Skipped (--no-sudo)"]
+    (out / "skipped.json").write_text(json.dumps(wrap_report(skip_tasks)) + "\n")
+
+    # 5c. Deferred running IDE scenario (must say Close app to update, never Reboot)
+    def_tasks = base_tasks()
+    for t in def_tasks:
+        if t["id"] == "antigravity-ide":
+            t["status"] = "DEFERRED"
+            t["notes"] = ["Antigravity Desktop IDE is running; close app to update"]
+    (out / "deferred-ide.json").write_text(json.dumps(wrap_report(def_tasks)) + "\n")
 
     # 6. Initial Alienware x17 R2 hardware + AlienFX lights + kernel speed state for fake-hw.sh
     hw_state = {
@@ -288,6 +461,9 @@ def main():
             "gpu_max_w": 175,
             "gpu_limit_writable": True,
             "uncapped": False,
+            "cpu_uncapped": False,
+            "gpu_uncapped": False,
+            "gpu_limit_state": "confirmed_limited",
         },
         "lights": {
             "available": True,

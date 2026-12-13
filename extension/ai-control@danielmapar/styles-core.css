@@ -1,6 +1,6 @@
 /* AI Fedora Control Center — Unified GNOME Shell 50/51 Dark-Glass Theme.
- * Cohesive precision palette:
- *   Primary accent:  cyan → cobalt   #0ea5e9 → #3b82f6  (active rings/bars: #22d3ee → #3b82f6)
+ * Cohesive WCAG AA precision palette:
+ *   Primary accent:  deep cobalt     #145cc0 → #104699  (active rings/bars: #22d3ee → #3b82f6)
  *   Semantic status: ok #34d399 · warn #fbbf24 · bad #f87171 · idle rgba(255,255,255,0.42)
  */
 
@@ -52,9 +52,12 @@
 .ac-tab:checked {
   color: #ffffff;
   background-gradient-direction: horizontal;
-  background-gradient-start: #0ea5e9;
-  background-gradient-end: #3b82f6;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  background-gradient-start: #145cc0;
+  background-gradient-end: #104699;
+}
+.ac-tab:checked:hover {
+  background-gradient-start: #104ba3;
+  background-gradient-end: #0c397d;
 }
 
 .ac-tab-inner { spacing: 6px; }
@@ -87,7 +90,7 @@
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   padding-bottom: 6px;
 }
-.ac-content { spacing: 0; padding: 0 2px; }
+.ac-content { spacing: 0; padding: 0 10px 0 2px; }
 .ac-tab-page { spacing: 10px; }
 
 /* ---------- unified summary hero (Updates) ---------- */
@@ -103,7 +106,8 @@
 .ac-upd-hero-top { spacing: 10px; }
 .ac-upd-hero-text { spacing: 2px; }
 .ac-upd-title { font-weight: 800; font-size: 0.96em; color: #ffffff; }
-.ac-upd-sub { font-size: 0.79em; color: rgba(255, 255, 255, 0.62); font-feature-settings: "tnum"; }
+.ac-upd-sub { font-size: 0.79em; color: rgba(255, 255, 255, 0.68); font-feature-settings: "tnum"; }
+.ac-upd-reason { font-size: 0.79em; color: #fde68a; padding-top: 2px; }
 
 .ac-banner-dot { width: 10px; height: 10px; border-radius: 5px; background-color: rgba(255, 255, 255, 0.35); }
 .ac-level-ok .ac-banner-dot   { background-color: #34d399; box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22); }
@@ -123,24 +127,34 @@
   background-color: rgba(255, 255, 255, 0.10);
   transition-duration: 120ms;
 }
-.ac-button:hover { background-color: rgba(255, 255, 255, 0.17); }
-.ac-button:active { background-color: rgba(255, 255, 255, 0.24); }
+.ac-button:hover { background-color: rgba(255, 255, 255, 0.16); }
+.ac-button:active { background-color: rgba(255, 255, 255, 0.20); }
 .ac-button:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.45); }
 .ac-button:insensitive { color: rgba(255, 255, 255, 0.44); background-color: rgba(255, 255, 255, 0.05); }
 .ac-button-accent {
   background-gradient-direction: horizontal;
-  background-gradient-start: #0ea5e9;
-  background-gradient-end: #3b82f6;
+  background-gradient-start: #145cc0;
+  background-gradient-end: #104699;
 }
 .ac-button-accent:hover {
-  background-gradient-start: #22d3ee;
-  background-gradient-end: #4f8cf7;
+  background-gradient-start: #104ba3;
+  background-gradient-end: #0c397d;
+}
+.ac-button-accent:active {
+  background-gradient-start: #0d3f8c;
+  background-gradient-end: #092f6b;
 }
 .ac-root .ac-button.ac-button-armed {
   background-gradient-direction: none;
   color: #fef3c7;
-  background-color: rgba(245, 158, 11, 0.34);
-  border: 1px solid rgba(251, 191, 36, 0.45);
+  background-color: rgba(180, 83, 9, 0.62);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+}
+.ac-root .ac-button.ac-button-armed:hover {
+  background-color: rgba(154, 65, 8, 0.78);
+}
+.ac-root .ac-button.ac-button-armed:active {
+  background-color: rgba(128, 52, 6, 0.88);
 }
 
 /* ---------- cards & collapsible drawers ---------- */
@@ -153,8 +167,8 @@
   background-color: rgba(255, 255, 255, 0.045);
 }
 .ac-list-card { spacing: 0; padding: 4px 12px; }
-.ac-muted { font-size: 0.84em; color: rgba(255, 255, 255, 0.56); padding: 4px; }
-.ac-section-aside { font-size: 0.79em; font-weight: 700; color: rgba(255, 255, 255, 0.62); font-feature-settings: "tnum"; }
+.ac-muted { font-size: 0.84em; color: rgba(255, 255, 255, 0.66); padding: 4px; }
+.ac-section-aside { font-size: 0.79em; font-weight: 700; color: rgba(255, 255, 255, 0.68); font-feature-settings: "tnum"; }
 
 .ac-drawer { spacing: 8px; }
 .ac-drawer-head {
@@ -165,14 +179,15 @@
   transition-duration: 120ms;
 }
 .ac-drawer-head:hover { background-color: rgba(255, 255, 255, 0.09); }
+.ac-drawer-head:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.45); }
 .ac-drawer-head:checked {
   border-color: rgba(34, 211, 238, 0.25);
   background-color: rgba(34, 211, 238, 0.07);
 }
 .ac-drawer-head-row { spacing: 8px; }
-.ac-drawer-chev { font-size: 0.85em; font-weight: 800; color: #38bdf8; }
+.ac-drawer-chev { font-size: 0.85em; font-weight: 800; color: #7dd3fc; }
 .ac-drawer-title { font-size: 0.85em; font-weight: 700; color: #f8fafc; }
-.ac-drawer-summary { font-size: 0.78em; color: rgba(255, 255, 255, 0.54); font-feature-settings: "tnum"; }
+.ac-drawer-summary { font-size: 0.78em; color: rgba(255, 255, 255, 0.68); font-feature-settings: "tnum"; }
 .ac-drawer-body { spacing: 8px; padding: 2px 2px 0 2px; }
 
 .ac-confirm-bar {
@@ -196,8 +211,10 @@
   transition-duration: 110ms;
 }
 .ac-cat-row-btn:hover { background-color: rgba(255, 255, 255, 0.05); }
-.ac-cat-chev { font-size: 0.82em; color: rgba(255, 255, 255, 0.45); padding-left: 2px; }
+.ac-cat-row-btn:focus { box-shadow: inset 0 0 0 2px rgba(34, 211, 238, 0.45); }
+.ac-cat-chev { font-size: 0.82em; color: rgba(255, 255, 255, 0.68); padding-left: 2px; }
 .ac-cat-items { spacing: 4px; padding: 0 6px 9px 28px; }
+.ac-row-more { font-size: 0.77em; color: rgba(255, 255, 255, 0.66); font-style: italic; }
 
 .ac-row {
   spacing: 10px;
@@ -213,13 +230,12 @@
 .ac-row-text { spacing: 2px; }
 .ac-row-top { spacing: 8px; }
 .ac-row-name { font-size: 0.89em; font-weight: 700; color: #f8fafc; }
-.ac-row-detail { font-size: 0.79em; color: rgba(255, 255, 255, 0.60); font-feature-settings: "tnum"; }
-.ac-row-item { font-size: 0.78em; color: rgba(255, 255, 255, 0.66); font-feature-settings: "tnum"; }
+.ac-row-detail { font-size: 0.79em; color: rgba(255, 255, 255, 0.66); font-feature-settings: "tnum"; }
+.ac-row-item { font-size: 0.78em; color: rgba(255, 255, 255, 0.72); font-feature-settings: "tnum"; }
 
 .ac-chip {
   spacing: 5px;
-  min-width: 4.4em;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
 }
 .ac-chip-dot { width: 6px; height: 6px; border-radius: 4px; }
@@ -230,7 +246,7 @@
 .ac-chip.ac-level-warn .ac-chip-dot { background-color: #fbbf24; }
 .ac-chip.ac-level-bad  { color: #fecaca; background-color: rgba(248, 113, 113, 0.18); }
 .ac-chip.ac-level-bad .ac-chip-dot { background-color: #f87171; }
-.ac-chip.ac-level-idle { color: rgba(255, 255, 255, 0.64); background-color: rgba(255, 255, 255, 0.08); }
+.ac-chip.ac-level-idle { color: rgba(255, 255, 255, 0.74); background-color: rgba(255, 255, 255, 0.08); }
 .ac-chip.ac-level-idle .ac-chip-dot { background-color: rgba(255, 255, 255, 0.36); }
 
 /* ---------- notices ---------- */
@@ -265,7 +281,7 @@
 .ac-ring-center { spacing: 0; }
 .ac-ring-pct { font-weight: 800; font-size: 1.24em; font-feature-settings: "tnum"; }
 .ac-ring-pct-wide { font-size: 1.06em; }
-.ac-ring-unit { font-size: 0.76em; font-weight: 600; color: rgba(255, 255, 255, 0.56); }
+.ac-ring-unit { font-size: 0.76em; font-weight: 600; color: rgba(255, 255, 255, 0.66); }
 .ac-ring-stack.ac-level-warn .ac-ring-pct { color: #fde68a; }
 .ac-ring-stack.ac-level-bad  .ac-ring-pct { color: #fca5a5; }
 
@@ -290,7 +306,7 @@
 .ac-speed-card { spacing: 9px; }
 .ac-clean-rows { spacing: 0; }
 .ac-kv-row { spacing: 8px; padding: 2px 2px; }
-.ac-kv-key { font-size: 0.80em; color: rgba(255, 255, 255, 0.62); }
+.ac-kv-key { font-size: 0.80em; color: rgba(255, 255, 255, 0.66); }
 .ac-kv-val { font-size: 0.80em; font-weight: 700; color: rgba(255, 255, 255, 0.92); font-feature-settings: "tnum"; }
 .ac-opt-feedback {
   font-size: 0.79em;
@@ -311,7 +327,7 @@
 /* ---------- shared footer ---------- */
 
 .ac-footer { spacing: 8px; padding: 9px 4px 2px 8px; }
-.ac-footer-status { font-size: 0.80em; color: rgba(255, 255, 255, 0.56); font-feature-settings: "tnum"; }
+.ac-footer-status { font-size: 0.80em; color: rgba(255, 255, 255, 0.66); font-feature-settings: "tnum"; }
 .ac-footer-status.ac-footer-busy { color: #38bdf8; }
 .ac-footer-status.ac-footer-ok   { color: #a7f3d0; }
 .ac-footer-status.ac-footer-warn { color: #fbbf24; }

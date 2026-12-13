@@ -30,7 +30,11 @@ const CHASSIS_VID_HEX: &str = "187C";
 const CHASSIS_PID_HEX: &str = "0550";
 const CHASSIS_REPORT_LEN: usize = 34;
 const POWER_STATES: [u8; 3] = [0x5C, 0x5D, 0x5F]; // AC awake, charging, battery awake
-const CHASSIS_LED_IDS: &[u8] = &[0, 1, 3, 4, 5, 6, 7, 8, 9];
+/// All 20 Alienware x17 R2 AW-ELC chassis/Tron/logo LED zones (`0..=19`), excluding `POWER_BUTTON_ID = 2`.
+pub const CHASSIS_LED_IDS: &[u8] = &[
+    0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+];
+const CHASSIS_LEDS_PER_PACKET: usize = 10;
 const POWER_BUTTON_ID: u8 = 2;
 
 const TEMPO_CEILING: f64 = 64.0;
@@ -102,6 +106,27 @@ pub fn build_chassis_packet(payload: &[u8], mods: &[(usize, &[u8])]) -> [u8; CHA
         }
     }
     buf
+}
+
+/// Build the two `0x03 0x27` AW-ELC color packets covering all 19 chassis LED zones
+/// (`0..=19` excluding `POWER_BUTTON_ID = 2`) for emission inside one `0x21` transaction.
+pub fn build_chassis_color_packets(rgb: (u8, u8, u8)) -> Vec<[u8; CHASSIS_REPORT_LEN]> {
+    let mut packets = Vec::with_capacity(2);
+    for chunk in CHASSIS_LED_IDS.chunks(CHASSIS_LEDS_PER_PACKET) {
+        let mut set_payload = [0u8; 5 + CHASSIS_LEDS_PER_PACKET];
+        set_payload[0] = rgb.0;
+        set_payload[1] = rgb.1;
+        set_payload[2] = rgb.2;
+        set_payload[3] = 0;
+        set_payload[4] = chunk.len() as u8;
+        set_payload[5..5 + chunk.len()].copy_from_slice(chunk);
+        let plen = 5 + chunk.len();
+        packets.push(build_chassis_packet(
+            &[0x03, 0x27],
+            &[(3, &set_payload[..plen])],
+        ));
+    }
+    packets
 }
 
 fn is_kbd_hidraw_dir(sys_dir: &Path) -> bool {
@@ -185,8 +210,8 @@ impl LightsController {
     pub fn telemetry(&self, cfg: &LightsConfig) -> LightsTelemetry {
         let keyboard_present = self.keyboard_dev.is_some();
         let chassis_present = self.chassis_dev.is_some();
-        let stealth_off = (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
-            || cfg.brightness == 0;
+        let stealth_off =
+            (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on) || cfg.brightness == 0;
         LightsTelemetry {
             available: keyboard_present || chassis_present,
             keyboard_present,
@@ -277,8 +302,8 @@ impl LightsController {
             ));
         }
 
-        let stealth = (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
-            || cfg.brightness == 0;
+        let stealth =
+            (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on) || cfg.brightness == 0;
         if stealth {
             Ok(format!("Lights Stealth Off ({})", applied.join(" + ")))
         } else {
@@ -306,7 +331,7 @@ pub struct LightsWorker {
     queue: Arc<(Mutex<LightsQueueState>, Condvar)>,
     dry_run: bool,
     has_devices: bool,
-    _handle: Option<thread::JoinHandle<()>>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl LightsWorker {
@@ -366,15 +391,15 @@ impl LightsWorker {
             queue,
             dry_run,
             has_devices,
-            _handle: handle,
+            handle,
         }
     }
 
     pub fn telemetry(&self, cfg: &LightsConfig) -> LightsTelemetry {
         let (lock, _) = &*self.queue;
         let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let stealth_off = (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
-            || cfg.brightness == 0;
+        let stealth_off =
+            (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on) || cfg.brightness == 0;
         LightsTelemetry {
             available: st.snapshot_meta.available,
             keyboard_present: st.snapshot_meta.keyboard_present,
@@ -415,18 +440,17 @@ impl LightsWorker {
             ));
         }
 
-        let summary = if (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on)
-            || cfg.brightness == 0
-        {
-            "Lights Stealth Off".to_string()
-        } else {
-            format!(
-                "Lights {} #{} {}%",
-                cfg.mode.as_str(),
-                cfg.color1,
-                cfg.brightness
-            )
-        };
+        let summary =
+            if (!cfg.keyboard_on && !cfg.chassis_on && !cfg.power_btn_on) || cfg.brightness == 0 {
+                "Lights Stealth Off".to_string()
+            } else {
+                format!(
+                    "Lights {} #{} {}%",
+                    cfg.mode.as_str(),
+                    cfg.color1,
+                    cfg.brightness
+                )
+            };
 
         let (lock, cv) = &*self.queue;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -446,6 +470,9 @@ impl LightsWorker {
 impl Drop for LightsWorker {
     fn drop(&mut self) {
         self.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -596,19 +623,24 @@ fn apply_chassis(path: &Path, cfg: &LightsConfig, c1: (u8, u8, u8)) -> Result<()
         (0, 0, 0)
     };
 
-    // Set chassis/Tron/logo LEDs via AW-ELC APIv4 `0x03 0x27`
-    let mut set_payload = [0u8; 20];
-    set_payload[0] = chassis_rgb.0;
-    set_payload[1] = chassis_rgb.1;
-    set_payload[2] = chassis_rgb.2;
-    set_payload[3] = 0;
-    set_payload[4] = CHASSIS_LED_IDS.len() as u8;
-    set_payload[5..5 + CHASSIS_LED_IDS.len()].copy_from_slice(CHASSIS_LED_IDS);
-    let plen = 5 + CHASSIS_LED_IDS.len();
-
-    chassis_write(&mut file, &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF], &[(4, &[4])])?;
-    chassis_write(&mut file, &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF], &[(4, &[1])])?;
-    chassis_write(&mut file, &[0x03, 0x27], &[(3, &set_payload[..plen])])?;
+    // Set all 19 chassis/Tron/logo LEDs (`0..=19` excluding `POWER_BUTTON_ID`) via two clean
+    // AW-ELC APIv4 `0x03 0x27` packets inside a single `0x21` transaction.
+    let color_packets = build_chassis_color_packets(chassis_rgb);
+    chassis_write(
+        &mut file,
+        &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF],
+        &[(4, &[4])],
+    )?;
+    chassis_write(
+        &mut file,
+        &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF],
+        &[(4, &[1])],
+    )?;
+    for pkt in &color_packets {
+        file.write_all(pkt)
+            .map_err(|e| format!("chassis hidraw write failed: {e}"))?;
+        thread::sleep(Duration::from_millis(5));
+    }
     chassis_write(&mut file, &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF], &[])?;
 
     // Power button across awake power states
@@ -621,7 +653,11 @@ fn apply_chassis(path: &Path, cfg: &LightsConfig, c1: (u8, u8, u8)) -> Result<()
     for cid in POWER_STATES {
         chassis_write(&mut file, &[0x03, 0x22], &[(4, &[4, 0, cid])])?;
         chassis_write(&mut file, &[0x03, 0x22], &[(4, &[1, 0, cid])])?;
-        chassis_write(&mut file, &[0x03, 0x23, 0x01, 0x00, 0x01], &[(6, &[POWER_BUTTON_ID])])?;
+        chassis_write(
+            &mut file,
+            &[0x03, 0x23, 0x01, 0x00, 0x01],
+            &[(6, &[POWER_BUTTON_ID])],
+        )?;
         chassis_write(
             &mut file,
             &[0x03, 0x24],
@@ -629,6 +665,10 @@ fn apply_chassis(path: &Path, cfg: &LightsConfig, c1: (u8, u8, u8)) -> Result<()
         )?;
         chassis_write(&mut file, &[0x03, 0x22], &[(4, &[2, 0, cid])])?;
     }
-    chassis_write(&mut file, &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF], &[(4, &[5])])?;
+    chassis_write(
+        &mut file,
+        &[0x03, 0x21, 0x00, 0x03, 0x00, 0xFF],
+        &[(4, &[5])],
+    )?;
     Ok(())
 }

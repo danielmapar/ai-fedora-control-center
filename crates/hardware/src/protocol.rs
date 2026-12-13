@@ -67,7 +67,7 @@ pub enum OptimizeAction {
     Trim,
     /// Flush dirty pages (`sync()`) and drop clean Linux page/dentry/inode caches.
     DropCaches,
-    /// One-click Quick Boost: `apply` + `drop-caches` + `journalctl vacuum` + `fstrim -av`.
+    /// One-click Quick Boost: reversible performance maintenance only (`apply` + `drop-caches` + `fstrim -av`; never runs irreversible `journalctl --vacuum`).
     Boost,
 }
 
@@ -387,11 +387,21 @@ pub struct PowerTelemetry {
     pub gpu_limit_writable: bool,
     pub uncapped: bool,
     #[serde(default)]
+    pub cpu_uncapped: bool,
+    #[serde(default)]
+    pub gpu_uncapped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_limit_state: Option<String>,
+    #[serde(default)]
     pub max_temp_c: Option<u8>,
     #[serde(default)]
     pub thermal_guard_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_guard_note: Option<String>,
+    #[serde(default)]
+    pub guard_fan_floor_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_fans_applied: Option<bool>,
     #[serde(default)]
     pub gmode_ready: bool,
     #[serde(default)]
@@ -463,6 +473,8 @@ pub struct Snapshot {
     pub last_action_domain: Option<String>,
     #[serde(default = "default_true")]
     pub last_action_ok: bool,
+    #[serde(default)]
+    pub maint_running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_error: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

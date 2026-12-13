@@ -46,6 +46,11 @@ struct Args {
     /// Invoked by systemd `ExecStopPost` so even SIGKILL/crash stops never leave clamps active.
     #[arg(long)]
     restore_defaults: bool,
+
+    /// Force GPU factory power restoration during `--restore-defaults` even if no daemon GPU
+    /// modification obligation was recorded for this boot (`R10-01`).
+    #[arg(long)]
+    force_gpu: bool,
 }
 
 fn install_signal_handlers() {
@@ -66,10 +71,13 @@ fn main() {
 
     if args.restore_defaults {
         let roots = SysfsRoots::default();
-        match Hardware::restore_boot_defaults_from_disk(roots, args.dry_run) {
+        match Hardware::restore_boot_defaults_from_disk_opts(roots, args.dry_run, args.force_gpu) {
             Ok(true) => eprintln!("[ai-controld] restored boot-captured hardware defaults"),
             Ok(false) => {}
-            Err(e) => eprintln!("[ai-controld] warning restoring boot defaults: {e}"),
+            Err(e) => {
+                eprintln!("[ai-controld] error restoring boot defaults: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }

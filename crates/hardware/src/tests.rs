@@ -122,7 +122,10 @@ impl TempFixture {
             let cf = cpu.join(format!("cpu{n}/cpufreq"));
             fs::create_dir_all(&cf).unwrap();
             write(&cf.join("scaling_governor"), "powersave");
-            write(&cf.join("scaling_available_governors"), "performance powersave");
+            write(
+                &cf.join("scaling_available_governors"),
+                "performance powersave",
+            );
             write(&cf.join("energy_performance_preference"), "power");
             write(
                 &cf.join("energy_performance_available_preferences"),
@@ -200,8 +203,14 @@ impl TempFixture {
             &sys_block.join("zram0/mm_stat"),
             "2097152 524288 1048576 0 1048576 0 0 0 0",
         );
-        write(&sys_block.join("nvme0n1/queue/scheduler"), "[mq-deadline] none");
-        write(&sys_block.join("nvme1n1/queue/scheduler"), "[none] mq-deadline");
+        write(
+            &sys_block.join("nvme0n1/queue/scheduler"),
+            "[mq-deadline] none",
+        );
+        write(
+            &sys_block.join("nvme1n1/queue/scheduler"),
+            "[none] mq-deadline",
+        );
 
         let tuned_active = root.join("tuned_active");
         write(&tuned_active, "throughput-performance");
@@ -246,6 +255,7 @@ impl TempFixture {
                 sys_block,
                 thp_enabled,
                 tuned_active,
+                fstrim_bin: None,
             },
             hid_roots: HidRoots {
                 sys_hidraw,
@@ -548,7 +558,11 @@ fn unix_socket_ipc_and_fast_shutdown() {
     let byte: u8 = 1;
     // SAFETY: valid non-blocking wake fd owned by `server`.
     unsafe {
-        let _ = libc::write(server.wake_fd(), &byte as *const u8 as *const libc::c_void, 1);
+        let _ = libc::write(
+            server.wake_fd(),
+            &byte as *const u8 as *const libc::c_void,
+            1,
+        );
     }
     srv_thread.join().unwrap();
     assert!(t0.elapsed() < Duration::from_millis(250));
@@ -696,7 +710,10 @@ fn thermal_guard_rejects_unsafe_low_caps_and_enforces_safe_floors() {
     // Must switch off `performance` to `balanced-performance` so Dell x17 R2 EC honors fan_boost=255
     assert_eq!(fx.read("acpi/platform_profile"), "balanced-performance");
     assert_eq!(fx.read("cpu/cpu0/cpufreq/scaling_governor"), "powersave");
-    assert_eq!(fx.read("cpu/cpu0/cpufreq/energy_performance_preference"), "balance_power");
+    assert_eq!(
+        fx.read("cpu/cpu0/cpufreq/energy_performance_preference"),
+        "balance_power"
+    );
     assert_eq!(fx.read("cpu/intel_pstate/no_turbo"), "1");
     // Hard floors: PL1 >= 30W, PL2 >= 45W, max_perf >= 45%, window >= 2s, min_perf UNTOUCHED (8)!
     assert_eq!(fx.read("cpu/intel_pstate/min_perf_pct"), "8");
@@ -906,7 +923,10 @@ fn watchdog_auto_releases_stuck_heavy_clamp_and_restores_stock() {
         "45000000"
     );
     assert_eq!(fx.read("hwmon/hwmon4/fan1_boost"), "0");
-    assert_eq!(ConfigStore::load(&fx.config_path).data.power.max_temp_c, None);
+    assert_eq!(
+        ConfigStore::load(&fx.config_path).data.power.max_temp_c,
+        None
+    );
 }
 
 #[test]
@@ -1026,12 +1046,12 @@ fn shutdown_and_exec_stop_post_restore_clamped_hardware_to_stock() {
     // 2. Simulate SIGKILL while clamped -> standalone `--restore-defaults` (ExecStopPost) restores stock!
     fx.write_rel("cpu/intel_pstate/max_perf_pct", "45");
     fx.write_rel("cpu/intel_pstate/no_turbo", "1");
-    fx.write_rel("powercap/intel-rapl:0/constraint_0_power_limit_uw", "30000000");
-    fx.write_rel("hwmon/hwmon4/fan1_boost", "255");
-    assert_eq!(
-        Hardware::restore_boot_defaults_from_disk(fx.sysfs.clone(), false).unwrap(),
-        true
+    fx.write_rel(
+        "powercap/intel-rapl:0/constraint_0_power_limit_uw",
+        "30000000",
     );
+    fx.write_rel("hwmon/hwmon4/fan1_boost", "255");
+    assert!(Hardware::restore_boot_defaults_from_disk(fx.sysfs.clone(), false).unwrap());
     assert_eq!(fx.read("cpu/intel_pstate/max_perf_pct"), "100");
     assert_eq!(fx.read("cpu/intel_pstate/no_turbo"), "0");
     assert_eq!(
@@ -1143,10 +1163,22 @@ fn stalled_fan_zero_rpm_raises_daemon_fault_and_caps_bogus_peaks() {
 fn uncap_then_stock_restores_independent_msr_and_mmio_limits() {
     let fx = TempFixture::new("msr_mmio_distinct");
     // Simulate real x17 R2 stock: 195W MSR, 165W MMIO
-    fx.write_rel("powercap/intel-rapl:0/constraint_0_power_limit_uw", "195000000");
-    fx.write_rel("powercap/intel-rapl:0/constraint_1_power_limit_uw", "195000000");
-    fx.write_rel("powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw", "165000000");
-    fx.write_rel("powercap/intel-rapl-mmio:0/constraint_1_power_limit_uw", "165000000");
+    fx.write_rel(
+        "powercap/intel-rapl:0/constraint_0_power_limit_uw",
+        "195000000",
+    );
+    fx.write_rel(
+        "powercap/intel-rapl:0/constraint_1_power_limit_uw",
+        "195000000",
+    );
+    fx.write_rel(
+        "powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw",
+        "165000000",
+    );
+    fx.write_rel(
+        "powercap/intel-rapl-mmio:0/constraint_1_power_limit_uw",
+        "165000000",
+    );
 
     let eng = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
     assert!(eng.handle_request(Request::UncapMaxWatts).ok);
@@ -1216,13 +1248,20 @@ fn lock_file_is_mode_0600_and_mutation_rate_limit_is_global() {
             rejected += 1;
         }
     }
-    assert!(rejected >= 3, "expected global mutation limiter to reject reconnect spam, got {rejected}");
+    assert!(
+        rejected >= 3,
+        "expected global mutation limiter to reject reconnect spam, got {rejected}"
+    );
 
     eng.stop();
     let byte: u8 = 1;
     // SAFETY: valid non-blocking wake fd owned by `server`.
     unsafe {
-        let _ = libc::write(server.wake_fd(), &byte as *const u8 as *const libc::c_void, 1);
+        let _ = libc::write(
+            server.wake_fd(),
+            &byte as *const u8 as *const libc::c_void,
+            1,
+        );
     }
     srv_thread.join().unwrap();
 }
@@ -1260,7 +1299,10 @@ fn defaults_persist_across_daemon_restart_same_boot() {
     // 2. Second daemon instance restarts within the SAME boot while clamped/tuned
     {
         let eng2 = ControlEngine::new(fx.sysfs.clone(), &fx.config_path, false);
-        assert!(eng2.handle_request(Request::SetTempCap { max_temp_c: None }).ok);
+        assert!(
+            eng2.handle_request(Request::SetTempCap { max_temp_c: None })
+                .ok
+        );
         assert!(
             eng2.handle_request(Request::Optimize {
                 action: OptimizeAction::Reset,
@@ -1428,7 +1470,11 @@ fn socket_lock_free_get_state_flock_and_line_cap() {
     let byte: u8 = 1;
     // SAFETY: valid non-blocking wake fd owned by `server`.
     unsafe {
-        let _ = libc::write(server.wake_fd(), &byte as *const u8 as *const libc::c_void, 1);
+        let _ = libc::write(
+            server.wake_fd(),
+            &byte as *const u8 as *const libc::c_void,
+            1,
+        );
     }
     srv_thread.join().unwrap();
 }
@@ -1454,8 +1500,14 @@ fn suspended_gpu_does_not_permanently_disable_probe_and_cpu_max_never_shrinks() 
     // `cpu_pl_max_w` MUST NEVER shrink below previously discovered 195W!
     let initial_max = hw.cpu_pl_max_w();
     assert_eq!(initial_max, 195);
-    fx.write_rel("powercap/intel-rapl:0/constraint_0_power_limit_uw", "30000000");
-    fx.write_rel("powercap/intel-rapl:0/constraint_1_power_limit_uw", "45000000");
+    fx.write_rel(
+        "powercap/intel-rapl:0/constraint_0_power_limit_uw",
+        "30000000",
+    );
+    fx.write_rel(
+        "powercap/intel-rapl:0/constraint_1_power_limit_uw",
+        "45000000",
+    );
     let _ = fs::remove_dir_all(fx.root.join("pci/0000:00:04.0/power_limits"));
     hw.refresh_devices();
     assert_eq!(hw.cpu_pl_max_w(), 195);
@@ -1487,3 +1539,6 @@ fn rpm_rate_limiting_prevents_double_stepping() {
     );
     assert!(third.next_boost > first.next_boost);
 }
+
+#[path = "tests_hardening.rs"]
+mod hardening;

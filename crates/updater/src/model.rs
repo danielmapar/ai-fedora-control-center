@@ -1,3 +1,4 @@
+pub use crate::vercmp::{parse_version_tuple, rpmvercmp_evr, ver_cmp};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -5,24 +6,58 @@ use std::collections::BTreeMap;
 pub const SCRIPT_VERSION: &str = "2.2.0";
 pub const SCHEMA_VERSION: u32 = 1;
 
-// Exit codes (deterministic contract matching update.py)
+// Exit codes (deterministic contract)
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FATAL: i32 = 1;
 pub const EXIT_PARTIAL: i32 = 2;
 pub const EXIT_LOCKED: i32 = 3;
 pub const EXIT_UPDATES_AVAILABLE: i32 = 10;
+pub const EXIT_CANCELLED: i32 = 130;
 
 // Pinned cryptographic fingerprints
 pub const ANTHROPIC_APT_GPG_FPR: &str = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE";
 pub const SIGNAL_APPIMAGE_GPG_FPR: &str = "4B16B7232DFAA439AD791002EF9F501F13EED94C";
+pub const AWS_CLI_GPG_FPR: &str = "FB5DB77FD5C118B80511ADA8A6310ACC4672475C";
+
+// Official AWS CLI Team <aws-cli@amazon.com> RSA-4096 PGP public key (pinned to AWS_CLI_GPG_FPR)
+pub const AWS_CLI_PGP_PUBLIC_KEY: &str = "\
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQINBF2Cr7UBEADJZHcgusOJl7ENSyumXh85z0TRV0xJorM2B/JL0kHOyigQluUG
+ZMLhENaG0bYatdrKP+3H91lvK050pXwnO/R7fB/FSTouki4ciIx5OuLlnJZIxSzx
+PqGl0mkxImLNbGWoi6Lto0LYxqHN2iQtzlwTVmq9733zd3XfcXrZ3+LblHAgEt5G
+TfNxEKJ8soPLyWmwDH6HWCnjZ/aIQRBTIQ05uVeEoYxSh6wOai7ss/KveoSNBbYz
+gbdzoqI2Y8cgH2nbfgp3DSasaLZEdCSsIsK1u05CinE7k2qZ7KgKAUIcT/cR/grk
+C6VwsnDU0OUCideXcQ8WeHutqvgZH1JgKDbznoIzeQHJD238GEu+eKhRHcz8/jeG
+94zkcgJOz3KbZGYMiTh277Fvj9zzvZsbMBCedV1BTg3TqgvdX4bdkhf5cH+7NtWO
+lrFj6UwAsGukBTAOxC0l/dnSmZhJ7Z1KmEWilro/gOrjtOxqRQutlIqG22TaqoPG
+fYVN+en3Zwbt97kcgZDwqbuykNt64oZWc4XKCa3mprEGC3IbJTBFqglXmZ7l9ywG
+EEUJYOlb2XrSuPWml39beWdKM8kzr1OjnlOm6+lpTRCBfo0wa9F8YZRhHPAkwKkX
+XDeOGpWRj4ohOx0d2GWkyV5xyN14p2tQOCdOODmz80yUTgRpPVQUtOEhXQARAQAB
+tCFBV1MgQ0xJIFRlYW0gPGF3cy1jbGlAYW1hem9uLmNvbT6JAlQEEwEIAD4CGwMF
+CwkIBwIGFQoJCAsCBBYCAwECHgECF4AWIQT7Xbd/1cEYuAURraimMQrMRnJHXAUC
+akV0ygUJDqP4lQAKCRCmMQrMRnJHXFHjD/9eyZLYcKuQOlLvtqSDtUBiEZf6ZZjM
+i3ygYH8rJNtuToUH+HvSpe819urJCquXhDrlK6N+aqW0hCLtNABJG/vsafIgvIYJ
+hSGgpgtNnQyMV1jViRWqPjbouw8OkYKBThUfT1i2Y+wn58ifs6ODBCmTexWtXspA
+Si+Gt49xDOW0APmbOPnI+a4HJW6tVEo6MWS0WjzpiBayR3d1A4pt4YrPfSdDgpLo
+h2SLQqlRqvvVZJaWBjhkErNFpfsBA06sDcPEOb0G8LBUbR4WOcdvhe5LubJbZuxC
+AG9kNPCVeQP1ixwjgjXKysaxeQ6rv0VzIQgRp6tLVLWhy6AKDNvLjFSsmXZ1Wl08
+Y/RlOHXlzLuQMRE6sR1wOdRxc9TsrNWTGiBK65cvSWOy03JeBkQQ8pesqltiyxI9
+U21kkgiXtTSKNGfKK8pO27D81YANhRqPK7iTp6kuFiY2WtOg90KTMNlIT+Ff85Y2
+b1rHj6Z0SrCkJujhWk3IBPic/wJgz01LEc/OAdUPlby90RJZcIBhSlWhT7mXnXIO
+c0HWlNQrns2s3CTyYwZSiSlYe9ApeLwhjDo8NhbFuCAy61l6O5UsR4AfZxx/rGKv
+2wFb1/RN/P4gNe6vmxZAPjR0AQcwD3tc2McimOLr/22kmPz8IH3I0X7WoSFr0Biz
+E91G7bb0hOb/cA==
+=knv7
+-----END PGP PUBLIC KEY BLOCK-----
+";
 
 // Official upstream URLs
 pub const ANTHROPIC_APT_BASE: &str = "https://downloads.claude.ai/claude-desktop/apt/stable";
 pub const ANTHROPIC_KEY_URL: &str = "https://downloads.claude.ai/claude-desktop/key.asc";
 pub const SIGNAL_FEED_URL: &str = "https://updates.signal.org/desktop/latest-linux.yml";
 pub const SIGNAL_DESKTOP_BASE: &str = "https://updates.signal.org/desktop";
-pub const ANTIGRAVITY_MANIFEST_URL: &str =
-    "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-linux.yml";
+pub const ANTIGRAVITY_MANIFEST_URL: &str = "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-linux.yml";
 pub const POSTMAN_CHANGELOG_URL: &str =
     "https://dl.pstmn.io/changelog?channel=stable&platform=linux_64";
 pub const KITTY_VERSION_URL: &str = "https://sw.kovidgoyal.net/kitty/current-version.txt";
@@ -31,13 +66,38 @@ pub const REX_RELEASE_API_URL: &str = "https://blob.superlogical.com/api/release
 pub const REX_RUNE_LATEST_JSON_URL: &str =
     "https://github.com/shuv1337/rex-rune/releases/latest/download/latest.json";
 pub const AWS_CLI_ZIP_URL: &str = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip";
+pub const AWS_CLI_SIG_URL: &str = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip.sig";
 pub const EGO_INFO_URL: &str = "https://extensions.gnome.org/extension-info/";
+
+// Strict per-product allowed download HTTPS origins (enforced before AND across redirects)
+pub const ANTIGRAVITY_ALLOWED_HOSTS: &[&str] = &[
+    "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+    "edgedl.me.gvt1.com",
+    "redirector.gvt1.com",
+    "dl.google.com",
+    "storage.googleapis.com",
+];
+pub const GITHUB_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+pub const AWS_ALLOWED_HOSTS: &[&str] = &["awscli.amazonaws.com"];
+pub const ANTHROPIC_ALLOWED_HOSTS: &[&str] = &["downloads.claude.ai"];
+pub const SIGNAL_ALLOWED_HOSTS: &[&str] = &["updates.signal.org"];
+pub const NODEJS_ALLOWED_HOSTS: &[&str] = &["nodejs.org"];
+pub const EGO_ALLOWED_HOSTS: &[&str] = &["extensions.gnome.org"];
 
 pub const USER_AGENT: &str = "ai-control-updater/2.2.0 (+https://localhost)";
 
 pub const DOWNLOADS_INSTALLER_EXTS: &[&str] = &["rpm", "deb", "appimage", "iso"];
 pub const PROTECTED_CONTAINER_NAMES: &[&str] = &["mt-local-pg", "mt-local-cognito"];
-pub const EPHEMERAL_CONTAINER_PREFIXES: &[&str] = &["lab-tls-test-", "tmp-", "ci-local-test-"];
+/// Affirmative Podman container labels required before a stopped container is eligible for cleanup (R2-06).
+pub const MANAGED_EPHEMERAL_LABELS: &[(&str, &str)] = &[
+    ("ai-control.ephemeral", "true"),
+    ("sigtunnel.ephemeral", "true"),
+];
 pub const VAR_TMP_SAFE_PREFIXES: &[&str] = &[
     "sigtunnel-api-rust-release-build.",
     "consumer-suites",
@@ -98,9 +158,9 @@ pub struct CliArgs {
     #[arg(long = "check", alias = "dry-run")]
     pub dry_run: bool,
 
-    /// NVMe cleanup tier (default: deep).
-    #[arg(long, value_enum, default_value_t = CleanupTier::Deep)]
-    pub cleanup: CleanupTier,
+    /// NVMe cleanup tier (default: none for live updates, deep for read-only --check).
+    #[arg(long = "cleanup", value_enum)]
+    pub cleanup_arg: Option<CleanupTier>,
 
     /// Skip all cleanup tasks (alias for --cleanup none).
     #[arg(long)]
@@ -207,6 +267,38 @@ pub struct CliArgs {
     pub no_color: bool,
 }
 
+impl CliArgs {
+    /// Resolve effective cleanup tier:
+    /// - `--no-cleanup` always forces `None`.
+    /// - Explicit `--cleanup <tier>` is always honored.
+    /// - Plain live `update` defaults to `CleanupTier::None` (consistent with GNOME UI).
+    /// - Read-only `--check` defaults to `CleanupTier::Deep` so storage audit is populated.
+    /// - `--cleanup-only` without `--cleanup` defaults to `CleanupTier::Safe`.
+    pub fn effective_cleanup(&self) -> CleanupTier {
+        if self.no_cleanup {
+            return CleanupTier::None;
+        }
+        if let Some(tier) = self.cleanup_arg {
+            return tier;
+        }
+        if self.dry_run && !self.cleanup_only {
+            CleanupTier::Deep
+        } else if self.cleanup_only {
+            CleanupTier::Safe
+        } else {
+            CleanupTier::None
+        }
+    }
+
+    pub fn is_subset_run(&self) -> bool {
+        !self.only.trim().is_empty()
+            || !self.skip.trim().is_empty()
+            || self.cleanup_only
+            || self.no_cleanup
+            || self.effective_cleanup().rank() < CleanupTier::Deep.rank()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Status {
@@ -247,6 +339,16 @@ pub struct TaskResult {
     pub estimated_reclaim_bytes: u64,
     pub notes: Vec<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub item_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub unknown_size_items: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub skipped_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failed_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub defer_reason: Option<String>,
 }
 
 impl TaskResult {
@@ -264,10 +366,19 @@ impl TaskResult {
             estimated_reclaim_bytes: 0,
             notes: Vec::new(),
             error: None,
+            item_count: None,
+            unknown_size_items: None,
+            skipped_count: None,
+            failed_count: None,
+            defer_reason: None,
         }
     }
 
-    pub fn with_before_after(mut self, before: impl Into<String>, after: impl Into<String>) -> Self {
+    pub fn with_before_after(
+        mut self,
+        before: impl Into<String>,
+        after: impl Into<String>,
+    ) -> Self {
         self.before = before.into();
         self.after = after.into();
         self
@@ -302,6 +413,31 @@ impl TaskResult {
         self.estimated_reclaim_bytes = bytes;
         self
     }
+
+    pub fn with_item_count(mut self, count: usize) -> Self {
+        self.item_count = Some(count);
+        self
+    }
+
+    pub fn with_unknown_size_items(mut self, count: usize) -> Self {
+        self.unknown_size_items = Some(count);
+        self
+    }
+
+    pub fn with_skipped_count(mut self, count: usize) -> Self {
+        self.skipped_count = Some(count);
+        self
+    }
+
+    pub fn with_failed_count(mut self, count: usize) -> Self {
+        self.failed_count = Some(count);
+        self
+    }
+
+    pub fn with_defer_reason(mut self, reason: impl Into<String>) -> Self {
+        self.defer_reason = Some(reason.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -316,6 +452,54 @@ pub struct DiskSnapshot {
     pub root_total_bytes: u64,
     pub boot_used_bytes: u64,
     pub boot_total_bytes: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CleanupTierPlan {
+    pub tier: String,
+    pub task_ids: Vec<String>,
+    pub estimated_reclaim_bytes: u64,
+    #[serde(default)]
+    pub item_count: usize,
+    #[serde(default)]
+    pub unknown_size_items: usize,
+    #[serde(default)]
+    pub unknown_size_count: usize,
+    #[serde(default = "default_true")]
+    pub estimate_complete: bool,
+    #[serde(default)]
+    pub unscanned_categories: Vec<String>,
+    pub scope_items: Vec<String>,
+    #[serde(default)]
+    pub destructive_categories: Vec<String>,
+}
+
+/// True per-tier Podman estimate breakdown computed in-memory from a single Podman query pass (R2-11).
+#[derive(Debug, Clone, Default)]
+pub struct PodmanTierBreakdown {
+    pub safe_est_bytes: u64,
+    pub safe_items: usize,
+    pub safe_unknown_size_items: usize,
+    pub deep_est_bytes: u64,
+    pub deep_items: usize,
+    pub deep_unknown_size_items: usize,
+    pub aggressive_est_bytes: u64,
+    pub aggressive_items: usize,
+    pub aggressive_unknown_size_items: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoCounts {
+    pub total: usize,
+    #[serde(default)]
+    pub updated: usize,
+    pub behind: usize,
+    pub skipped: usize,
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +524,20 @@ pub struct Report {
     pub disk_after: DiskSnapshot,
     pub net_root_reclaimed_bytes: i128,
     pub net_boot_reclaimed_bytes: i128,
+    #[serde(default)]
+    pub is_subset_run: bool,
+    #[serde(default)]
+    pub requested_task_ids: Vec<String>,
+    #[serde(default)]
+    pub repos_total: usize,
+    #[serde(default)]
+    pub repos_behind: usize,
+    #[serde(default)]
+    pub repos_skipped: usize,
+    #[serde(default)]
+    pub repos_failed: usize,
+    #[serde(default)]
+    pub cleanup_tier_plan: BTreeMap<String, CleanupTierPlan>,
     pub results: Vec<TaskResult>,
 }
 
@@ -361,168 +559,4 @@ pub fn fmt_signed_bytes(n: i128) -> String {
         v /= 1024.0;
     }
     format!("{sign}{v:.2} TiB")
-}
-
-pub fn parse_version_tuple(v: &str) -> Vec<u64> {
-    let cleaned = v.trim().trim_start_matches(['v', 'V']);
-    let mut out = Vec::new();
-    let mut cur: Option<u64> = None;
-    for b in cleaned.bytes() {
-        if b.is_ascii_digit() {
-            let d = (b - b'0') as u64;
-            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
-        } else if let Some(n) = cur.take() {
-            out.push(n);
-        }
-    }
-    if let Some(n) = cur {
-        out.push(n);
-    }
-    if out.is_empty() {
-        out.push(0);
-    }
-    out
-}
-
-pub fn ver_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ta = parse_version_tuple(a);
-    let mut tb = parse_version_tuple(b);
-    let n = ta.len().max(tb.len());
-    ta.resize(n, 0);
-    tb.resize(n, 0);
-    ta.cmp(&tb)
-}
-
-/// Pure-Rust implementation of RPM's `rpmvercmp` (EVR: `[epoch:]version[-release]`,
-/// supporting tilde `~` pre-releases, caret `^` post-releases, numeric > alpha segments,
-/// and exact leading-zero stripping without spawning `rpmdev-vercmp`).
-pub fn rpmvercmp_evr(a: &str, b: &str) -> std::cmp::Ordering {
-    fn split_evr(s: &str) -> (u64, &str, &str) {
-        let s = s.trim();
-        let (epoch, rest) = if let Some((ep, r)) = s.split_once(':')
-            && !ep.is_empty()
-            && ep.bytes().all(|b| b.is_ascii_digit())
-        {
-            (ep.parse::<u64>().unwrap_or(0), r)
-        } else {
-            (0, s)
-        };
-        let (ver, rel) = rest.split_once('-').unwrap_or((rest, ""));
-        (epoch, ver, rel)
-    }
-
-    fn cmp_part(a: &str, b: &str) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let ab = a.as_bytes();
-        let bb = b.as_bytes();
-        let mut ia = 0usize;
-        let mut ib = 0usize;
-
-        while ia < ab.len() || ib < bb.len() {
-            while ia < ab.len() && !ab[ia].is_ascii_alphanumeric() && ab[ia] != b'~' && ab[ia] != b'^' {
-                ia += 1;
-            }
-            while ib < bb.len() && !bb[ib].is_ascii_alphanumeric() && bb[ib] != b'~' && bb[ib] != b'^' {
-                ib += 1;
-            }
-
-            // Tilde sorts older than everything (even end-of-string)
-            let a_tilde = ia < ab.len() && ab[ia] == b'~';
-            let b_tilde = ib < bb.len() && bb[ib] == b'~';
-            if a_tilde || b_tilde {
-                if !a_tilde {
-                    return Ordering::Greater;
-                }
-                if !b_tilde {
-                    return Ordering::Less;
-                }
-                ia += 1;
-                ib += 1;
-                continue;
-            }
-
-            // Caret sorts newer than end-of-string, older than other chars
-            let a_caret = ia < ab.len() && ab[ia] == b'^';
-            let b_caret = ib < bb.len() && bb[ib] == b'^';
-            if a_caret || b_caret {
-                if ia >= ab.len() {
-                    return Ordering::Less;
-                }
-                if ib >= bb.len() {
-                    return Ordering::Greater;
-                }
-                if !a_caret {
-                    return Ordering::Greater;
-                }
-                if !b_caret {
-                    return Ordering::Less;
-                }
-                ia += 1;
-                ib += 1;
-                continue;
-            }
-
-            if ia >= ab.len() || ib >= bb.len() {
-                break;
-            }
-
-            let is_num = ab[ia].is_ascii_digit();
-            let a_start = ia;
-            let b_start = ib;
-            if is_num {
-                while ia < ab.len() && ab[ia].is_ascii_digit() {
-                    ia += 1;
-                }
-                while ib < bb.len() && bb[ib].is_ascii_digit() {
-                    ib += 1;
-                }
-            } else {
-                while ia < ab.len() && ab[ia].is_ascii_alphabetic() {
-                    ia += 1;
-                }
-                while ib < bb.len() && bb[ib].is_ascii_alphabetic() {
-                    ib += 1;
-                }
-            }
-
-            if ib == b_start {
-                // One segment is numeric and the other is alphabetic: numeric wins
-                return if is_num { Ordering::Greater } else { Ordering::Less };
-            }
-
-            if is_num {
-                let mut sa = &ab[a_start..ia];
-                let mut sb = &bb[b_start..ib];
-                while sa.len() > 1 && sa[0] == b'0' {
-                    sa = &sa[1..];
-                }
-                while sb.len() > 1 && sb[0] == b'0' {
-                    sb = &sb[1..];
-                }
-                match sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)) {
-                    Ordering::Equal => {}
-                    ord => return ord,
-                }
-            } else {
-                match ab[a_start..ia].cmp(&bb[b_start..ib]) {
-                    Ordering::Equal => {}
-                    ord => return ord,
-                }
-            }
-        }
-
-        if ia >= ab.len() && ib >= bb.len() {
-            Ordering::Equal
-        } else if ia < ab.len() {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        }
-    }
-
-    let (ea, va, ra) = split_evr(a);
-    let (eb, vb, rb) = split_evr(b);
-    ea.cmp(&eb)
-        .then_with(|| cmp_part(va, vb))
-        .then_with(|| cmp_part(ra, rb))
 }

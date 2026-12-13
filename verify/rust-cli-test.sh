@@ -61,9 +61,24 @@ print("ok")
 PY
 )" ok "updater --check --stream frames & snapshot schema valid"
 
-# BrokenPipe closes cleanly without panic
-bp_err=$("$UPD" --check --stream --only akmods,needs-restarting,ai-skills --no-sudo --log-file none --snapshot-file none 2>&1 | head -n 1 >/dev/null; echo "ok")
-check "$bp_err" ok "updater BrokenPipe closes cleanly"
+# BrokenPipe closes cleanly without panic (real exit-status + stderr verification)
+bp_check=$(python3 -I - "$UPD" <<'PY'
+import signal, subprocess, sys
+p = subprocess.Popen(
+    [sys.argv[1], "--check", "--stream", "--only", "akmods,needs-restarting,ai-skills", "--no-sudo", "--log-file", "none", "--snapshot-file", "none"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+)
+first = p.stdout.readline()
+p.stdout.close()
+stderr = p.stderr.read()
+rc = p.wait(timeout=15)
+assert first.strip().startswith("{"), f"missing first JSON frame: {first!r}"
+assert "panicked at" not in stderr and "RUST_BACKTRACE" not in stderr, f"panic on BrokenPipe: {stderr[:200]}"
+assert rc in (0, -signal.SIGPIPE, 128 + signal.SIGPIPE), f"unexpected BrokenPipe exit status: {rc} stderr={stderr[:200]}"
+print("ok")
+PY
+)
+check "$bp_check" ok "updater BrokenPipe exits cleanly with zero panic"
 
 # Single-instance flock returns EXIT_LOCKED (3)
 lock_rc=$(python3 -I - "$UPD" <<'PY'

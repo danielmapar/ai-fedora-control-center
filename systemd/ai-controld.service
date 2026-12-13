@@ -8,6 +8,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
+Group=wheel
 # Safe-mode escape hatches:
 #   1) Pass `ai_control.safe=1` on kernel cmdline
 #   2) Create `/etc/ai-control-safe`
@@ -19,15 +20,23 @@ RestartSec=3
 TimeoutStopSec=5
 
 RuntimeDirectory=ai-control
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 StateDirectory=ai-control
 StateDirectoryMode=0750
 
-# Hardening compatible with sysfs/hwmon/powercap/hidraw/proc-sys/NVML/fstrim writes
+# Hardening compatible with sysfs/hwmon/powercap/hidraw/proc-sys/NVML and fstrim -a
 NoNewPrivileges=yes
+ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX
 LockPersonality=yes
 RestrictRealtime=yes

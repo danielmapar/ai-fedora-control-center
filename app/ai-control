@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # AI Fedora Control Center — Unified CLI & GNOME Shell Launcher.
-#   ai-control               -> enable extension if needed & open the top-bar menu
-#   ai-control --quit        -> disable the top-bar extension cleanly
-#   ai-control check [...]   -> run read-only Rust update & NVMe check
-#   ai-control update [...]  -> run full Rust update + cleanup
-#   ai-control clean [tier]  -> run NVMe & app trash cleanup (safe|deep|aggressive)
-#   ai-control sync          -> sync all Desktop/Workspace GitHub repos & Agent Skills
-#   ai-control <hw-subcmd>   -> forward status|stream|fan|power|profile|uncap|stock|light|optimize|auto-all|max-all|ping to ai-control-hw
+#   ai-control                      -> enable extension if needed & open the top-bar menu
+#   ai-control --open-tab TAB [SUB] -> open menu directly on a specific tab / sub-tab
+#   ai-control --quit               -> disable the top-bar extension cleanly
+#   ai-control check [...]          -> run read-only Rust update & NVMe check
+#   ai-control update [...]         -> run full Rust update (no implicit cleanup; pass --cleanup safe|deep to include)
+#   ai-control clean [tier]         -> run NVMe & app trash cleanup (safe|deep|aggressive)
+#   ai-control sync                 -> sync all Desktop/Workspace GitHub repos & Agent Skills
+#   ai-control <hw-subcmd>          -> forward status|stream|fan|power|profile|uncap|stock|light|optimize|auto-all|max-all|ping to ai-control-hw
 
 set -euo pipefail
 
@@ -14,21 +15,33 @@ UUID="ai-control@danielmapar"
 DBUS_DEST="org.gnome.Shell"
 DBUS_PATH="/io/github/danielmapar/AiControl"
 DBUS_IFACE="io.github.danielmapar.AiControl"
+BASH_BIN="/usr/bin/bash"
 
 UPDATER_BIN="${AI_CONTROL_UPDATER_BIN:-$HOME/.local/bin/ai-control-updater}"
 HW_BIN="${AI_CONTROL_HW_BIN:-$HOME/.local/bin/ai-control-hw}"
 
 open_menu() {
+    local tab="${1:-}"
+    local subtab="${2:-}"
     if command -v gnome-extensions >/dev/null 2>&1; then
         gnome-extensions enable "$UUID" >/dev/null 2>&1 || true
     fi
     if command -v gdbus >/dev/null 2>&1; then
         for _ in 1 2 3 4 5; do
-            if gdbus call --session \
-                --dest "$DBUS_DEST" \
-                --object-path "$DBUS_PATH" \
-                --method "${DBUS_IFACE}.Open" >/dev/null 2>&1; then
-                return 0
+            if [[ -n "$tab" ]]; then
+                if gdbus call --session \
+                    --dest "$DBUS_DEST" \
+                    --object-path "$DBUS_PATH" \
+                    --method "${DBUS_IFACE}.OpenTab" "$tab" "$subtab" >/dev/null 2>&1; then
+                    return 0
+                fi
+            else
+                if gdbus call --session \
+                    --dest "$DBUS_DEST" \
+                    --object-path "$DBUS_PATH" \
+                    --method "${DBUS_IFACE}.Open" >/dev/null 2>&1; then
+                    return 0
+                fi
             fi
             sleep 0.25
         done
@@ -51,11 +64,12 @@ AI Fedora Control Center — Unified CLI
 UI Controls:
   ai-control                      Open the top-bar popover (enables extension if off)
   ai-control --open               Same as above
+  ai-control --open-tab TAB [SUB] Open the popover on updates|hardware|optimize [fans|power|power-confirm|lights]
   ai-control --quit               Disable the top-bar extension cleanly
 
 Updates, Workspace Sync & Storage Cleanup (Rust ai-control-updater):
   ai-control check [args...]      Read-only audit of OS, drivers, apps, repos, skills & NVMe
-  ai-control update [args...]     Full system/app/workspace update + safe cleanup
+  ai-control update [args...]     Full system/app/workspace update (--cleanup none by default)
   ai-control sync                 Sync all Desktop/Workspace GitHub repos & 3-root Agent Skills
   ai-control clean [safe|deep]    Clean app/browser/system caches, Podman & stale builds
 
@@ -64,10 +78,10 @@ Hardware, Fans, Power, AlienFX Lights & Kernel Speed (Rust ai-control-hw):
   ai-control stream               Live NDJSON telemetry stream
   ai-control fan <1..4> ...       Control individual fan (auto | boost <pct> | rpm <n> | max)
   ai-control auto-all | max-all   Set all fans to EC Auto or Physical Max (G-Mode)
-  ai-control temp-cap <C|off>     Hard thermal ceiling guard (e.g. 70°C via RAPL+Turbo+Fans)
+  ai-control temp-cap <C|off>     Hard thermal ceiling guard (60°C–95°C via RAPL+Turbo+Fans)
   ai-control power ...            CPU PL1/PL2, GPU watts, governor, EPP, turbo, TCC ceiling
   ai-control profile <name>       Set platform_profile (quiet|balanced|performance|...)
-  ai-control uncap | stock        Unleash max watts (195W CPU / 175W GPU) or restore stock
+  ai-control uncap | stock        Unleash max watts (up to hardware limits) or restore stock
   ai-control light ...            Control AlienFX RGB chassis & keyboard lights
   ai-control optimize <action>    Kernel speed optimizer: apply | boost | trim | reset
   ai-control ping                 Check ai-controld daemon health
@@ -89,10 +103,10 @@ open_terminal_cmd() {
     fi
     local runner='bin="$1"; shift; "$bin" "$@"; rc=$?; printf "\n--- Finished (exit %d). Press Enter to close. ---\n" "$rc"; read -r _; exit "$rc"'
     case "$term" in
-        ghostty)        exec ghostty "--title=$title" -e bash -c "$runner" _ "$@" ;;
-        ptyxis)         exec ptyxis --new-window -- bash -c "$runner" _ "$@" ;;
-        gnome-terminal) exec gnome-terminal --title "$title" -- bash -c "$runner" _ "$@" ;;
-        kitty)          exec kitty --title "$title" -- bash -c "$runner" _ "$@" ;;
+        ghostty)        exec ghostty "--title=$title" -e "$BASH_BIN" -c "$runner" _ "$@" ;;
+        ptyxis)         exec ptyxis --new-window -- "$BASH_BIN" -c "$runner" _ "$@" ;;
+        gnome-terminal) exec gnome-terminal --title "$title" -- "$BASH_BIN" -c "$runner" _ "$@" ;;
+        kitty)          exec kitty --title "$title" -- "$BASH_BIN" -c "$runner" _ "$@" ;;
     esac
 }
 
@@ -103,6 +117,10 @@ case "$cmd" in
         ;;
     --open|open)
         open_menu
+        ;;
+    --open-tab|open-tab)
+        shift
+        open_menu "${1:-updates}" "${2:-}"
         ;;
     --quit|quit)
         quit_menu
@@ -118,21 +136,26 @@ case "$cmd" in
     update|run)
         shift
         has_cleanup=0
+        has_snap=0
         for a in "$@"; do
-            if [[ "$a" == "--cleanup" || "$a" == --cleanup=* ]]; then
+            if [[ "$a" == "--cleanup" || "$a" == --cleanup=* || "$a" == "--no-cleanup" ]]; then
                 has_cleanup=1
-                break
+            fi
+            if [[ "$a" == "--snapshot-file" || "$a" == --snapshot-file=* ]]; then
+                has_snap=1
             fi
         done
         if [[ "$has_cleanup" -eq 1 ]]; then
             exec "$UPDATER_BIN" "$@"
+        elif [[ "$has_snap" -eq 1 ]]; then
+            exec "$UPDATER_BIN" --cleanup none "$@"
         else
-            exec "$UPDATER_BIN" --cleanup safe "$@"
+            exec "$UPDATER_BIN" --cleanup none --snapshot-file none "$@"
         fi
         ;;
     sync)
         shift
-        exec "$UPDATER_BIN" --only git-repos,ai-skills --cleanup none "$@"
+        exec "$UPDATER_BIN" --only git-repos,ai-skills --cleanup none --snapshot-file none "$@"
         ;;
     clean)
         shift
@@ -143,11 +166,11 @@ case "$cmd" in
             tier="deep"
         fi
         if [[ "$tier" == "aggressive" ]]; then
-            exec "$UPDATER_BIN" --cleanup-only --cleanup aggressive "$@"
+            exec "$UPDATER_BIN" --cleanup-only --cleanup aggressive --snapshot-file none "$@"
         elif [[ "$tier" == "safe" ]]; then
-            exec "$UPDATER_BIN" --cleanup-only --cleanup safe "$@"
+            exec "$UPDATER_BIN" --cleanup-only --cleanup safe --snapshot-file none "$@"
         else
-            exec "$UPDATER_BIN" --cleanup-only --cleanup deep "$@"
+            exec "$UPDATER_BIN" --cleanup-only --cleanup deep --snapshot-file none "$@"
         fi
         ;;
     lights)

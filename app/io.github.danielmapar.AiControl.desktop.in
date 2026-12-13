@@ -13,12 +13,12 @@ StartupNotify=false
 Actions=update-all;unleash;optimize-speed;fans-auto;quit;
 
 [Desktop Action update-all]
-Name=Update All & Deep Clean
-Exec=@BIN@ --terminal update --cleanup deep
+Name=Update All
+Exec=@BIN@ --terminal update --cleanup none --snapshot-file none
 
 [Desktop Action unleash]
-Name=Unleash Max Watts
-Exec=@BIN@ uncap
+Name=Power & Max Watts Override
+Exec=@BIN@ --open-tab hardware power-confirm
 
 [Desktop Action optimize-speed]
 Name=Optimize OS & NVMe Speed

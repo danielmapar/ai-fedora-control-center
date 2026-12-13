@@ -39,6 +39,7 @@ impl RpmController {
 
     /// Rate-limited closed-loop step for the live daemon loop so rapid IPC requests
     /// cannot double-step a fan faster than the EC spins up.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_rate_limited(
         &mut self,
         fan: u8,
@@ -61,7 +62,13 @@ impl RpmController {
                 at_physical_max: st.at_physical_max,
             };
         }
-        let res = self.step(fan, target_rpm, measured_rpm, current_boost, observed_max_rpm);
+        let res = self.step(
+            fan,
+            target_rpm,
+            measured_rpm,
+            current_boost,
+            observed_max_rpm,
+        );
         if let Some(st) = self.channels.get_mut(&fan) {
             st.last_step_at = Some(now);
         }

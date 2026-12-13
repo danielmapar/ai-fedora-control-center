@@ -4,6 +4,30 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+// Absolute system binary paths (AC-SEC-4: never allow ~/.local/bin in PATH to shadow root/system tools)
+pub const SUDO_BIN: &str = "/usr/bin/sudo";
+pub const DNF5_BIN: &str = "/usr/bin/dnf5";
+pub const RPM_BIN: &str = "/usr/bin/rpm";
+pub const RPMBUILD_BIN: &str = "/usr/bin/rpmbuild";
+pub const PODMAN_BIN: &str = "/usr/bin/podman";
+pub const GPG_BIN: &str = "/usr/bin/gpg";
+pub const TAR_BIN: &str = "/usr/bin/tar";
+pub const AR_BIN: &str = "/usr/bin/ar";
+pub const GIT_BIN: &str = "/usr/bin/git";
+pub const BASH_BIN: &str = "/usr/bin/bash";
+pub const SYSTEMCTL_BIN: &str = "/usr/bin/systemctl";
+pub const FLATPAK_BIN: &str = "/usr/bin/flatpak";
+pub const AKMODS_BIN: &str = "/usr/bin/akmods";
+pub const DKMS_BIN: &str = "/usr/bin/dkms";
+pub const FWUPDMGR_BIN: &str = "/usr/bin/fwupdmgr";
+pub const BTRFS_BIN: &str = "/usr/bin/btrfs";
+pub const FSTRIM_BIN: &str = "/usr/bin/fstrim";
+pub const JOURNALCTL_BIN: &str = "/usr/bin/journalctl";
+pub const PYTHON3_BIN: &str = "/usr/bin/python3";
+pub const GNOME_SHELL_BIN: &str = "/usr/bin/gnome-shell";
+pub const GNOME_EXTENSIONS_BIN: &str = "/usr/bin/gnome-extensions";
+pub const SSH_BIN: &str = "/usr/bin/ssh";
+
 #[derive(Debug, Clone)]
 pub struct HostPaths {
     pub home: PathBuf,
@@ -157,13 +181,18 @@ pub fn build_protected_paths(hp: &HostPaths) -> ProtectedRegistry {
         hp.home.join(".codex").join("sessions"),
         hp.home.join(".codex").join("outputs"),
         hp.home.join(".codex").join("packages"),
-        hp.home.join(".gemini").join("antigravity-cli").join("conversations"),
+        hp.home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations"),
         hp.home.join(".gemini").join("config"),
         hp.home.join(".claude").join("skills"),
         hp.home.join(".agents").join("skills"),
         // Active SDK/E2E/tool caches
         hp.cache.join("ms-playwright"),
-        hp.cache.join("codex-runtimes").join("codex-primary-runtime"),
+        hp.cache
+            .join("codex-runtimes")
+            .join("codex-primary-runtime"),
         hp.cache.join("guia-gt-2027"),
         // Personal directories
         hp.home.join("Documents"),
@@ -199,6 +228,16 @@ pub fn is_executable_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn system_bin_exists(abs_path: &str) -> bool {
+    is_executable_file(Path::new(abs_path))
+}
+
+#[cfg(test)]
+pub fn resolve_system_bin(abs_path: &'static str) -> &'static str {
+    debug_assert!(abs_path.starts_with('/'));
+    abs_path
+}
+
 pub fn which_in_path(bin: &str, path_var: &str) -> Option<PathBuf> {
     if bin.contains('/') {
         let p = PathBuf::from(bin);
@@ -232,12 +271,28 @@ pub fn parse_os_release() -> HashMap<String, String> {
 }
 
 pub fn discover_uv_bin(hp: &HostPaths) -> Option<PathBuf> {
+    let path_var = env::var("PATH").unwrap_or_default();
+    discover_uv_bin_with_path(hp, &path_var)
+}
+
+pub fn discover_uv_bin_in_env(
+    hp: &HostPaths,
+    env_map: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let path_var = env_map.get("PATH").map(String::as_str).unwrap_or("");
+    discover_uv_bin_with_path(hp, path_var)
+}
+
+fn discover_uv_bin_with_path(hp: &HostPaths, path_var: &str) -> Option<PathBuf> {
     let receipt = hp.home.join(".config").join("uv").join("uv-receipt.json");
     if let Ok(raw) = fs::read_to_string(&receipt)
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
         && let Some(prefix) = val.get("install_prefix").and_then(|v| v.as_str())
     {
-        for cand in [Path::new(prefix).join("uv"), Path::new(prefix).join("bin").join("uv")] {
+        for cand in [
+            Path::new(prefix).join("uv"),
+            Path::new(prefix).join("bin").join("uv"),
+        ] {
             if is_executable_file(&cand) {
                 return Some(cand);
             }
@@ -252,8 +307,7 @@ pub fn discover_uv_bin(hp: &HostPaths) -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    let path_var = env::var("PATH").unwrap_or_default();
-    which_in_path("uv", &path_var)
+    which_in_path("uv", path_var)
 }
 
 pub fn discover_android_cmdline_bin(hp: &HostPaths) -> Option<PathBuf> {
@@ -281,7 +335,23 @@ pub fn discover_android_cmdline_bin(hp: &HostPaths) -> Option<PathBuf> {
 }
 
 pub fn build_canonical_env(hp: &HostPaths) -> HashMap<String, String> {
-    let mut env_map: HashMap<String, String> = env::vars().collect();
+    // R26-02: Never call `env::vars()` which panics (aborting release builds) on any non-UTF-8
+    // environment variable (e.g. raw `0xff` bytes in `PATH`!). Skip non-UTF-8 entries safely
+    // while `InheritedPath::capture_from_process_env()` separately records `NonUtf8` for fail-closed
+    // launcher discovery.
+    let raw_env: HashMap<String, String> = env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    build_canonical_env_from_raw(hp, raw_env)
+}
+
+/// Normalize a raw process environment for deterministic child tool execution (R25-01: exposed
+/// separately so tests can exercise the exact production normalization path without mutating
+/// process-global `PATH`).
+pub fn build_canonical_env_from_raw(
+    hp: &HostPaths,
+    mut env_map: HashMap<String, String>,
+) -> HashMap<String, String> {
     let mut extra: Vec<PathBuf> = vec![hp.local_bin.clone(), hp.cargo_bin.clone()];
     if let Some(ab) = discover_android_cmdline_bin(hp) {
         extra.push(ab);
@@ -308,9 +378,11 @@ pub fn build_canonical_env(hp: &HostPaths) -> HashMap<String, String> {
             merged.push(s.to_string());
         }
     }
+    env_map.retain(|k, _| !k.starts_with("GIT_"));
     env_map.insert("PATH".to_string(), merged.join(":"));
     env_map.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
     env_map.insert("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
+    env_map.insert("GIT_ALLOW_PROTOCOL".to_string(), "https:ssh".to_string());
     env_map.insert("SSH_ASKPASS".to_string(), "/bin/false".to_string());
     env_map.insert("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string());
     env_map
@@ -361,7 +433,6 @@ pub fn discover_primary_git_repos(hp: &HostPaths) -> Vec<PathBuf> {
     }
 
     // 2. Dynamically discover ALL git repos directly under ~/Desktop/Workspace/
-    //    (ai-fedora-control-center, ai-tracker-fedora-linux, vm-control-plane, and any future repo)
     if let Ok(entries) = fs::read_dir(&hp.workspace) {
         let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         kids.sort();

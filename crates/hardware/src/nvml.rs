@@ -26,8 +26,7 @@ type FnGetTemp = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_uint
 type FnGetPowerUsage = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_uint;
 type FnGetPowerLimit = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_uint;
 type FnGetPowerDefault = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_uint;
-type FnGetPowerConstraints =
-    unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut c_uint) -> c_uint;
+type FnGetPowerConstraints = unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut c_uint) -> c_uint;
 type FnSetPowerLimit = unsafe extern "C" fn(NvmlDevice, c_uint) -> c_uint;
 type FnGetUtil = unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> c_uint;
 type FnGetClock = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_uint;
@@ -39,7 +38,12 @@ pub struct NvmlSnapshot {
     pub watts_live: Option<f32>,
     pub util_pct: Option<u32>,
     pub clock_mhz: Option<u32>,
-    pub limit_w: Option<u32>,
+    /// Live configured power-management limit (`nvmlDeviceGetPowerManagementLimit`).
+    /// Authoritative for confirming overrides, uncap state, and stock restoration (`R5-02`).
+    pub management_limit_w: Option<u32>,
+    /// Live enforced power limit (`nvmlDeviceGetEnforcedPowerLimit`), which may reflect an
+    /// external thermal/firmware limiter. NEVER substituted for `management_limit_w` (`R5-02`).
+    pub enforced_limit_w: Option<u32>,
     pub default_w: Option<u32>,
     pub min_w: Option<u32>,
     pub max_w: Option<u32>,
@@ -58,13 +62,12 @@ pub struct NvmlClient {
     device: NvmlDevice,
     name: Option<String>,
     cached_default_w: Option<u32>,
-    cached_min_w: Option<u32>,
-    cached_max_w: Option<u32>,
     fn_shutdown: FnShutdown,
     fn_get_temp: Option<FnGetTemp>,
     fn_get_power_usage: Option<FnGetPowerUsage>,
     fn_get_power_limit: Option<FnGetPowerLimit>,
     fn_get_enforced_power_limit: Option<FnGetPowerLimit>,
+    fn_get_power_constraints: Option<FnGetPowerConstraints>,
     fn_set_power_limit: Option<FnSetPowerLimit>,
     fn_get_util: Option<FnGetUtil>,
     fn_get_clock: Option<FnGetClock>,
@@ -85,12 +88,50 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, sym: &'static [u8]) -> Option<T
     }
 }
 
+/// Convert NVML milliwatts to rounded whole watts.
+pub(crate) fn mw_to_watts_rounded(mw: u32) -> u32 {
+    mw.saturating_add(500) / 1000
+}
+
+/// Validate and convert live NVML milliwatt power-limit constraints `(min_mw, max_mw)` into
+/// whole watts. Returns `(Some(min_w), Some(max_w))` ONLY when `min_w > 0 && max_w >= min_w`;
+/// never substitutes synthetic bounds (`R6-03`, `R8-04`).
+pub(crate) fn parse_power_constraints_w(
+    constraints_mw: Option<(u32, u32)>,
+) -> (Option<u32>, Option<u32>) {
+    match constraints_mw {
+        Some((min_mw, max_mw)) => {
+            let min_w = mw_to_watts_rounded(min_mw);
+            let max_w = mw_to_watts_rounded(max_mw);
+            if min_w > 0 && max_w >= min_w {
+                (Some(min_w), Some(max_w))
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    }
+}
+
+/// Resolve `(management_limit_w, enforced_limit_w)` independently from live NVML milliwatt
+/// queries. NEVER falls back from `management_limit_w` to `enforced_limit_w` or `default_w`
+/// (`R4-02`, `R5-02`).
+pub(crate) fn resolve_live_power_limits_w(
+    management_mw: Option<u32>,
+    enforced_mw: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    (
+        management_mw.map(mw_to_watts_rounded),
+        enforced_mw.map(mw_to_watts_rounded),
+    )
+}
+
 impl NvmlClient {
     pub fn open() -> Option<Self> {
         let candidates: &[&[u8]] = &[
-            b"libnvidia-ml.so.1\0",
             b"/usr/lib64/libnvidia-ml.so.1\0",
             b"/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1\0",
+            b"libnvidia-ml.so.1\0",
         ];
 
         let mut handle = ptr::null_mut();
@@ -162,16 +203,7 @@ impl NvmlClient {
             if let Some(f) = fn_get_power_default {
                 let mut mw: c_uint = 0;
                 if f(device, &mut mw) == NVML_SUCCESS {
-                    cached_default_w = Some((mw + 500) / 1000);
-                }
-            }
-            let (mut cached_min_w, mut cached_max_w) = (None, None);
-            if let Some(f) = fn_get_power_constraints {
-                let mut min_mw: c_uint = 0;
-                let mut max_mw: c_uint = 0;
-                if f(device, &mut min_mw, &mut max_mw) == NVML_SUCCESS {
-                    cached_min_w = Some((min_mw + 500) / 1000);
-                    cached_max_w = Some((max_mw + 500) / 1000);
+                    cached_default_w = Some(mw_to_watts_rounded(mw));
                 }
             }
 
@@ -180,13 +212,12 @@ impl NvmlClient {
                 device,
                 name,
                 cached_default_w,
-                cached_min_w,
-                cached_max_w,
                 fn_shutdown,
                 fn_get_temp: load_sym(handle, b"nvmlDeviceGetTemperature\0"),
                 fn_get_power_usage: load_sym(handle, b"nvmlDeviceGetPowerUsage\0"),
                 fn_get_power_limit: load_sym(handle, b"nvmlDeviceGetPowerManagementLimit\0"),
                 fn_get_enforced_power_limit: load_sym(handle, b"nvmlDeviceGetEnforcedPowerLimit\0"),
+                fn_get_power_constraints,
                 fn_set_power_limit: load_sym(handle, b"nvmlDeviceSetPowerManagementLimit\0"),
                 fn_get_util: load_sym(handle, b"nvmlDeviceGetUtilizationRates\0"),
                 fn_get_clock: load_sym(handle, b"nvmlDeviceGetClockInfo\0"),
@@ -194,6 +225,52 @@ impl NvmlClient {
         };
 
         Some(result)
+    }
+
+    /// Dynamically query live NVML power-limit constraints `(min_w, max_w)` via
+    /// `nvmlDeviceGetPowerManagementLimitConstraints` so runtime constraint changes (e.g.
+    /// firmware envelope expansion during pending stock recovery) are observed immediately
+    /// without restarting the daemon (`R8-04`).
+    pub fn refresh_constraints(&self) -> (Option<u32>, Option<u32>) {
+        let raw = self.fn_get_power_constraints.and_then(|f| {
+            let mut min_mw: c_uint = 0;
+            let mut max_mw: c_uint = 0;
+            // SAFETY: Valid NVML device handle and writable output pointers.
+            if unsafe { f(self.device, &mut min_mw, &mut max_mw) } == NVML_SUCCESS {
+                Some((min_mw, max_mw))
+            } else {
+                None
+            }
+        });
+        parse_power_constraints_w(raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock_for_test(
+        name: Option<String>,
+        default_w: Option<u32>,
+        fn_get_power_limit: Option<FnGetPowerLimit>,
+        fn_get_power_constraints: Option<FnGetPowerConstraints>,
+        fn_set_power_limit: Option<FnSetPowerLimit>,
+    ) -> Self {
+        extern "C" fn noop_shutdown() -> c_uint {
+            NVML_SUCCESS
+        }
+        Self {
+            handle: ptr::null_mut(),
+            device: ptr::null_mut(),
+            name,
+            cached_default_w: default_w,
+            fn_shutdown: noop_shutdown,
+            fn_get_temp: None,
+            fn_get_power_usage: None,
+            fn_get_power_limit,
+            fn_get_enforced_power_limit: None,
+            fn_get_power_constraints,
+            fn_set_power_limit,
+            fn_get_util: None,
+            fn_get_clock: None,
+        }
     }
 
     pub fn snapshot(&self) -> NvmlSnapshot {
@@ -231,27 +308,31 @@ impl NvmlClient {
             }
         }
         snap.default_w = self.cached_default_w;
-        snap.min_w = self.cached_min_w;
-        snap.max_w = self.cached_max_w;
+        // Dynamically refresh constraints from NVML on every snapshot (`R8-04`).
+        let (min_w, max_w) = self.refresh_constraints();
+        snap.min_w = min_w;
+        snap.max_w = max_w;
+        let mut management_mw: Option<u32> = None;
+        if let Some(f) = self.fn_get_power_limit {
+            let mut mw: c_uint = 0;
+            // SAFETY: Valid NVML device handle and writable output pointer.
+            if unsafe { f(self.device, &mut mw) } == NVML_SUCCESS {
+                management_mw = Some(mw);
+            }
+        }
+        let mut enforced_mw: Option<u32> = None;
         if let Some(f) = self.fn_get_enforced_power_limit {
             let mut mw: c_uint = 0;
             // SAFETY: Valid NVML device handle and writable output pointer.
             if unsafe { f(self.device, &mut mw) } == NVML_SUCCESS {
-                snap.limit_w = Some((mw + 500) / 1000);
+                enforced_mw = Some(mw);
             }
         }
-        if snap.limit_w.is_none()
-            && let Some(f) = self.fn_get_power_limit
-        {
-            let mut mw: c_uint = 0;
-            // SAFETY: Valid NVML device handle and writable output pointer.
-            if unsafe { f(self.device, &mut mw) } == NVML_SUCCESS {
-                snap.limit_w = Some((mw + 500) / 1000);
-            }
-        }
-        if snap.limit_w.is_none() {
-            snap.limit_w = snap.default_w;
-        }
+        // Keep `management_limit_w` and `enforced_limit_w` strictly separate — NEVER substitute
+        // `enforced_limit_w` or `cached_default_w` for a missing `management_limit_w` (`R4-02`, `R5-02`).
+        let (mgmt_w, enf_w) = resolve_live_power_limits_w(management_mw, enforced_mw);
+        snap.management_limit_w = mgmt_w;
+        snap.enforced_limit_w = enf_w;
         snap
     }
 
@@ -273,10 +354,12 @@ impl NvmlClient {
 
 impl Drop for NvmlClient {
     fn drop(&mut self) {
-        // SAFETY: `fn_shutdown` and `handle` are valid for the lifetime of `NvmlClient`.
-        unsafe {
-            let _ = (self.fn_shutdown)();
-            let _rc: c_int = libc::dlclose(self.handle);
+        if !self.handle.is_null() {
+            // SAFETY: `fn_shutdown` and `handle` are valid for the lifetime of `NvmlClient`.
+            unsafe {
+                let _ = (self.fn_shutdown)();
+                let _rc: c_int = libc::dlclose(self.handle);
+            }
         }
     }
 }

@@ -95,7 +95,9 @@ def default_state():
             "uncapped": False,
             "max_temp_c": 70,
             "thermal_guard_active": False,
-            "thermal_guard_note": "Armed <= 70°C (cool)",
+            "thermal_guard_note": "Armed ≤ 70°C (cool)",
+            "guard_fan_floor_pct": 0,
+            "guard_fans_applied": None,
             "gmode_ready": True,
             "gmode_active": False,
         },
@@ -326,6 +328,8 @@ def main():
             st["config"]["power"]["max_temp_c"] = None
             st["power"]["thermal_guard_active"] = False
             st["power"]["thermal_guard_note"] = None
+            st["power"]["guard_fan_floor_pct"] = 0
+            st["power"]["guard_fans_applied"] = None
             st["last_action_note"] = "Thermal Guard disabled"
         else:
             req_cap = int(raw_v.rstrip("c°"))
@@ -335,9 +339,23 @@ def main():
             else:
                 st["power"]["max_temp_c"] = req_cap
                 st["config"]["power"]["max_temp_c"] = req_cap
-                st["power"]["thermal_guard_active"] = st.get("cpu_temp_c", 0) >= req_cap - 6
-                st["power"]["thermal_guard_note"] = f"Armed <= {req_cap}°C (boot-safe · >= 30W floor)"
-                st["last_action_note"] = f"Thermal Guard armed <= {req_cap}°C"
+                cur_temp = st.get("cpu_temp_c", 0)
+                active = cur_temp >= req_cap - 6
+                st["power"]["thermal_guard_active"] = active
+                if active:
+                    floor_pct = 100 if cur_temp >= req_cap else 47
+                    st["power"]["guard_fan_floor_pct"] = floor_pct
+                    st["power"]["guard_fans_applied"] = True
+                    st["power"]["thermal_guard_note"] = (
+                        f"Clamping ≤ {req_cap}°C: Max Fans (≥ 30W floor)"
+                        if floor_pct >= 100
+                        else f"Proactive cooling ≤ {req_cap}°C: fan floor {floor_pct}% (≥ 30W floor)"
+                    )
+                else:
+                    st["power"]["guard_fan_floor_pct"] = 0
+                    st["power"]["guard_fans_applied"] = None
+                    st["power"]["thermal_guard_note"] = f"Armed ≤ {req_cap}°C (boot-safe · ≥ 30W floor)"
+                st["last_action_note"] = f"Thermal Guard armed ≤ {req_cap}°C"
     elif cmd == "boost-all":
         val = int(args[1])
         raw = val if "--raw" in args else pct_to_raw(val)
@@ -510,7 +528,9 @@ def main():
             m["mem_cached_mib"] = max(512, m.get("mem_cached_mib", 4096) // 4)
             m["last_trim_result"] = "/: 4.2 GiB trimmed"
             m["last_optimize_ts_ms"] = now_ms
-            st["last_action_note"] = "Quick Boost: VM+NVMe tuned · Caches dropped · Journal <=500M · TRIM ok"
+            st["last_action_note"] = "Quick Boost: VM+NVMe tuned · Caches dropped · TRIM ok"
+        st["last_action_domain"] = "optimize"
+        st["last_action_ok"] = True
 
     st["timestamp_ms"] = int(time.time() * 1000)
     save_state(st)
