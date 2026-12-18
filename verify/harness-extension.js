@@ -354,6 +354,43 @@ export default class HarnessExtension extends Extension {
             await sleep(200);
         });
 
+        await test('Tab 1: Updates', 'Daily timer validates, saves, changes, pauses and restores local time', async () => {
+            const drawer = findButton(menu(), /^More Actions$/);
+            const status = text => collectLabels(menu()).includes(text);
+            const adjust = (re, count) => {
+                const button = findButton(menu(), re);
+                for (let i = 0; i < count; i++)
+                    clickBtn(button);
+            };
+            const before = updRuns();
+            clickBtn(drawer);
+            await waitUntil(() => status('Automatic updates are off'), 3000);
+            assert(status('09:00'), 'expected the default local time');
+            adjust(/15 minutes earlier/, 37);
+            assert(status('23:45'), 'midnight did not wrap backwards');
+            adjust(/15 minutes later/, 26);
+            assert(status('06:15'), 'midnight did not wrap forwards');
+            clickBtn(findButton(menu(), /^Enable$/));
+            await waitUntil(() => status('Every day at 06:15 local time'), 3000);
+            await sleep(350);
+            await shotActor('02b-daily-updates', menu());
+            adjust(/15 minutes earlier/, 35);
+            clickBtn(findButton(menu(), /^Save$/));
+            await waitUntil(() => status('Every day at 21:30 local time'), 3000);
+            write(`${SC}/fail-once`, 'restart');
+            adjust(/15 minutes later/, 1);
+            clickBtn(findButton(menu(), /^Save$/));
+            await waitUntil(() => status('Could not verify the schedule. Run ai-control schedule status.'), 3000);
+            clickBtn(drawer);
+            clickBtn(drawer);
+            await waitUntil(() => status('Every day at 21:30 local time'), 3000);
+            clickBtn(findButton(menu(), /^Pause$/));
+            await waitUntil(() => status('Automatic updates are off'), 3000);
+            assert(status('21:30'), 'pause lost the selected time');
+            assert(updRuns() === before, 'editing the timer started the updater');
+            clickBtn(drawer);
+        });
+
         await test('Tab 1: Updates', 'Accurate repo counts, single Reboot banner, truthful skipped/deferred/partial & stale-cache preservation', async () => {
             setScenario('updates-dirty', 0.1);
             ind.refreshAll(true);

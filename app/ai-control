@@ -70,6 +70,7 @@ UI Controls:
 Updates, Workspace Sync & Storage Cleanup (Rust ai-control-updater):
   ai-control check [args...]      Read-only audit of OS, drivers, apps, repos, skills & NVMe
   ai-control update [args...]     Full system/app/workspace update (--cleanup none by default)
+  ai-control schedule [status | daily HH:MM | off]   Automatic user updates in local time
   ai-control sync                 Sync all Desktop/Workspace GitHub repos & 3-root Agent Skills
   ai-control clean [safe|deep]    Clean app/browser/system caches, Podman & stale builds
 
@@ -128,6 +129,10 @@ case "$cmd" in
     --terminal)
         shift
         open_terminal_cmd "AI Fedora Control Center" "$0" "$@"
+        ;;
+    schedule)
+        shift
+        exec "$HOME/.local/bin/ai-control-schedule" "$@"
         ;;
     check)
         shift

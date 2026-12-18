@@ -100,7 +100,20 @@ fn main() {
     WAKE_WRITE_FD.store(server.wake_fd(), Ordering::SeqCst);
     install_signal_handlers();
 
-    let engine = ControlEngine::new(SysfsRoots::default(), &args.config, args.dry_run);
+    // The simulator must never read or replace the live daemon's recovery
+    // evidence. Keep its verified baseline for the lifetime of this process.
+    let mut roots = SysfsRoots::default();
+    let _sandbox = if args.dry_run {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| {
+            eprintln!("[ai-controld] could not isolate dry-run state: {e}");
+            std::process::exit(1);
+        });
+        roots.boot_defaults_path = dir.path().join("boot-defaults.json");
+        Some(dir)
+    } else {
+        None
+    };
+    let engine = ControlEngine::new(roots, &args.config, args.dry_run);
     let eng_loop = Arc::clone(&engine);
     let control_thread = thread::Builder::new()
         .name("ac-control".into())

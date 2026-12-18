@@ -64,6 +64,7 @@ EOF
     chmod 755 "$BOX/home/.local/bin/ai-control-updater" "$BOX/home/.local/bin/ai-control-hw"
 else
     install -m 755 "$V/fake-updater.sh" "$BOX/home/.local/bin/ai-control-updater"
+    install -m 755 "$REPO/target/release/ai-control-schedule" "$BOX/home/.local/bin/ai-control-schedule"
     install -m 755 "$V/fake-hw.sh" "$BOX/home/.local/bin/ai-control-hw"
     python3 -I "$V/scenarios.py" "$BOX/home/scenarios"
     cp "$BOX/home/scenarios/updates-dirty.json" "$BOX/home/.cache/ai-control/updater-snapshot.json"

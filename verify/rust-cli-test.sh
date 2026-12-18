@@ -41,6 +41,26 @@ XDG_CACHE_HOME="$T/cache-dry" "$UPD" --dry-run --only akmods --no-sudo --log-fil
 check "$rc" 0 "updater plain --dry-run exits 0"
 check "$([ ! -e "$T/cache-dry/ai-control/updater-snapshot.json" ] && echo clean || echo mutated)" clean "updater plain --dry-run writes zero snapshot"
 
+# Scheduled checks must not prompt for sudo or mistake protected Fedora
+# metadata for a successful package check.
+if [[ -e /usr/lib/sysimage/libdnf5/packages.toml && ! -r /usr/lib/sysimage/libdnf5/packages.toml ]]; then
+    "$UPD" --check --stream --only dnf,needs-restarting --no-sudo --log-file none --snapshot-file none \
+        >"$T/private.ndjson" 2>"$T/private.err" </dev/null
+    check "$?" 0 "scheduled DNF check completes without privileges"
+    check "$(python3 -I - "$T/private.ndjson" <<'PY'
+import json, sys
+frame = json.loads(open(sys.argv[1]).readlines()[-1])
+results = {task["id"]: task for task in frame["results"]}
+assert results["dnf"]["status"] == "SKIPPED"
+assert results["dnf"]["requires_sudo"]
+assert "administrator" in " ".join(results["dnf"]["notes"])
+assert results["needs-restarting"]["status"] != "FAILED"
+assert not frame["pending"]
+print("ok")
+PY
+)" ok "private DNF metadata yields an explicit skip instead of a false update or reboot"
+fi
+
 # --check --stream NDJSON framing + snapshot persistence
 SNAP="$T/snap.json"
 "$UPD" --check --stream --only akmods,needs-restarting --no-sudo --log-file none --snapshot-file "$SNAP" >"$T/stream.ndjson" 2>"$T/stream.err" </dev/null; rc=$?

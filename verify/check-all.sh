@@ -77,6 +77,9 @@ bash verify/app-test.sh
 step "8. Rust CLI contract tests (verify/rust-cli-test.sh)"
 bash verify/rust-cli-test.sh
 
+step "8b. Daily schedule and systemd user timer"
+python3 -I verify/schedule-test.py
+
 if command -v systemd-analyze >/dev/null 2>&1; then
     step "9. Systemd unit verification (systemd/ai-controld.service)"
     systemd-analyze verify systemd/ai-controld.service

@@ -1,0 +1,21 @@
+[Unit]
+Description=AI Control Center user updates and dashboard scan
+StartLimitIntervalSec=1h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment=GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 SSH_ASKPASS_REQUIRE=never
+StandardInput=null
+StandardOutput=null
+UMask=0077
+Nice=10
+TimeoutStartSec=2h
+TimeoutStopSec=15min
+ExecStart=%h/.local/bin/ai-control-updater --no-sudo --cleanup none --snapshot-file none
+# Refresh the full dashboard even after a partially failed update.
+ExecStopPost=%h/.local/bin/ai-control-updater --check --stream --no-sudo --cleanup deep
+# Exit 3 means another updater holds the lock. Never replay other failures.
+RestartForceExitStatus=3
+RestartSec=10min

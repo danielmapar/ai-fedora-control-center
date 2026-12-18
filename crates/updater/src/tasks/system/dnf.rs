@@ -54,15 +54,45 @@ fn dir_has_fresh_file_ext(dir: &Path, ext: &str, max_age_secs: u64) -> bool {
     false
 }
 
+// Some Fedora installs restrict DNF's package state to root. Never classify
+// that as a pending reboot or a clean scan, or prompt from a scheduled run.
+fn private_dnf_state() -> bool {
+    fs::File::open("/usr/lib/sysimage/libdnf5/packages.toml")
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+fn needs_admin(id: &str, name: &str) -> TaskResult {
+    TaskResult::new(id, "system", name, Status::Skipped)
+        .with_sudo(true)
+        .with_note("DNF package data requires administrator access. Use Update All to approve.")
+}
+
 pub fn task_dnf_upgrade(ctx: &RunContext) -> TaskResult {
     let running_k = kernel_release();
     let before_k = ctx.newest_installed_kernel();
+    let private = private_dnf_state();
+    if private && (ctx.dry_run || !ctx.sudo.is_available()) {
+        return needs_admin("dnf", "Fedora DNF5 packages");
+    }
 
     let persistent_cache = ctx.hp.cache.join("ai-control").join("dnf5-cache");
     let has_fresh_persistent =
         persistent_cache.is_dir() && dir_has_fresh_file_ext(&persistent_cache, "solv", 1800);
 
-    let chk = if ctx.dry_run {
+    let chk = if private {
+        ctx.run(
+            &[
+                SUDO_BIN,
+                "-n",
+                DNF5_BIN,
+                "check-upgrade",
+                "--refresh",
+                "-y",
+                "--json",
+            ],
+            300.0,
+        )
+    } else if ctx.dry_run {
         if has_fresh_persistent {
             let opt = format!("--setopt=cachedir={}", persistent_cache.display());
             ctx.run(
@@ -247,26 +277,24 @@ pub fn task_needs_restarting(ctx: &RunContext) -> TaskResult {
 
     let skip_dnf5 = any_rpm_installed_since_boot(ctx) == Some(false);
     if !skip_dnf5 {
-        let (nr, nrs) = ctx.io_join(
-            || {
-                ctx.run(
-                    &[DNF5_BIN, "--disablerepo=*", "needs-restarting", "--json"],
-                    60.0,
-                )
-            },
-            || {
-                ctx.run(
-                    &[
-                        DNF5_BIN,
-                        "--disablerepo=*",
-                        "needs-restarting",
-                        "-s",
-                        "--json",
-                    ],
-                    60.0,
-                )
-            },
-        );
+        let private = private_dnf_state();
+        if private && (ctx.dry_run || !ctx.sudo.is_available()) {
+            return needs_admin("needs-restarting", "Reboot & service restart check")
+                .with_before_after(&running_k, &newest_k);
+        }
+        let probe = |services: bool| {
+            let mut argv = Vec::new();
+            if private {
+                argv.extend([SUDO_BIN, "-n"]);
+            }
+            argv.extend([DNF5_BIN, "--disablerepo=*", "needs-restarting"]);
+            if services {
+                argv.push("-s");
+            }
+            argv.push("--json");
+            ctx.run(&argv, 60.0)
+        };
+        let (nr, nrs) = ctx.io_join(|| probe(false), || probe(true));
 
         if nr.code != 0 && nr.code != 1 {
             return TaskResult::new(

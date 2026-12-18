@@ -118,6 +118,14 @@
 /* ---------- buttons ---------- */
 
 .ac-actions-row { spacing: 8px; }
+.ac-schedule-time {
+    padding: 5px 8px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background-color: rgba(0, 0, 0, 0.30);
+    color: #f8fafc;
+    font-feature-settings: "tnum";
+}
 .ac-button {
   padding: 7px 13px;
   border-radius: 999px;

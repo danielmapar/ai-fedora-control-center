@@ -1,0 +1,23 @@
+#!/usr/bin/bash
+# Simulate only the schedule helper's user manager, never the real bus.
+set -eu
+[[ $1 == --user && $2 == --no-pager ]] || exit 40
+shift 2
+dir=$HOME/scenarios
+echo "$*" >> "$dir/systemctl.log"
+if [[ -e $dir/fail-once ]] && [[ $(cat "$dir/fail-once") == "$1" ]]; then
+    rm "$dir/fail-once"
+    exit 42
+fi
+[[ $1 == daemon-reload || " $* " == *" ai-control-update.timer "* ]] || exit 41
+case "$1" in
+    show)
+        if [[ -e $dir/active ]]; then echo ActiveState=active; else echo ActiveState=inactive; fi
+        if [[ -e $dir/enabled ]]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
+        ;;
+    enable) touch "$dir/enabled" ;;
+    disable) [[ $2 == --now ]]; rm -f "$dir/active" "$dir/enabled" ;;
+    restart) touch "$dir/active" ;;
+    daemon-reload) ;;
+    *) exit 43 ;;
+esac

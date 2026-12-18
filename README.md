@@ -31,6 +31,16 @@ Built as the visual sibling to **AI Tracker** (`ai-tracker-fedora-linux`), **AI 
 
 ---
 
+## Automatic daily updates
+
+Open **Updates → More Actions → Daily updates**. Pick a local time with the 15-minute controls and choose **Enable**. The suggested time is 09:00. **Save** changes it and **Pause** keeps the selected time. Installing a new build preserves your schedule.
+
+For minute precision, run `ai-control schedule daily 09:30`. Check the enabled state and next run with `ai-control schedule status`, or pause with `ai-control schedule off`.
+
+The [systemd user timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html) follows local time once a day, including daylight saving changes. It catches up once when the user manager starts after a missed run. The menu can stay closed. The updater runs with `--no-sudo --cleanup none`, including supported user applications, command-line tools, repository sync and skills. System packages that need administrator approval stay pending for **Update All**. The timer never performs storage cleanup or reboots.
+
+The updater shares its lock with manual checks. When the updater is busy the service retries after ten minutes, with at most four starts per hour. It follows the update with a read-only dashboard scan. Inspect the last result with `systemctl --user status ai-control-update.service`. The updater saves private run logs under `~/.local/state/update-py/runs/`.
+
 ## Visual Tour
 
 ### Tab 1 &middot; Updates, Workspace GitHub Sync & Agent Skills

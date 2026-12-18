@@ -77,6 +77,12 @@ install_user() {
 
     echo "==> Installing Rust binaries & unified CLI into $bin_dir..."
     install -m 0755 "$ROOT/target/release/ai-control-updater" "$bin_dir/ai-control-updater"
+    install -m 0755 "$ROOT/target/release/ai-control-schedule" "$bin_dir/ai-control-schedule"
+    local units="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
+    install -Dm0644 "$ROOT/systemd/ai-control-update.service" "$units/ai-control-update.service"
+    if systemctl --user is-active --quiet ai-control-update.timer 2>/dev/null; then
+        systemctl --user daemon-reload
+    fi
     install -m 0755 "$ROOT/target/release/ai-control-hw" "$bin_dir/ai-control-hw"
     install -m 0755 "$ROOT/app/ai-control" "$bin_dir/ai-control"
 

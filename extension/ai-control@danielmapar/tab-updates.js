@@ -1,6 +1,8 @@
 // AI Fedora Control Center — Tab 1: Updates (calm, zero-flicker in-place 4-category view).
 // Zero static sibling imports: receives widgets & presentation via factory opts.
 
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import St from 'gi://St';
 
 export function createUpdatesTab({
@@ -116,12 +118,14 @@ export function createUpdatesTab({
 
     // 4. Collapsed "More Actions" Drawer (subset actions pass --snapshot-file none)
     const moreDrawer = makeDrawer('More Actions', {
-        summary: 'Sync · User-only',
+        summary: 'Schedule · Sync · User tools',
         onFocus: btn => scrollIntoView?.(btn),
         onToggle: open => {
             scheduleFit?.();
-            if (open)
+            if (open) {
                 scrollIntoView?.(moreDrawer.box);
+                configure(['status']);
+            }
         },
     });
     const moreRow = hbox('ac-actions-row', {x_expand: true});
@@ -152,6 +156,81 @@ export function createUpdatesTab({
         ));
 
     add(moreRow, syncBtn, userBtn);
+    const scheduleRow = hbox('ac-actions-row', {x_expand: true, y_align: ALIGN.CENTER});
+    const status = wrapped('Checking schedule…', 'ac-upd-sub', {x_expand: true});
+    const time = lbl('09:00', 'ac-schedule-time', {y_align: ALIGN.CENTER});
+    const step = (label, delta) => {
+        const button = new St.Button({
+            label, style_class: 'ac-button', can_focus: true,
+            accessible_name: delta < 0 ? '15 minutes earlier' : '15 minutes later',
+        });
+        button.connect('clicked', () => {
+            const [hours, minutes] = time.text.split(':').map(Number);
+            const next = (hours * 60 + minutes + delta + 1440) % 1440;
+            const two = n => String(n).padStart(2, '0');
+            setText(time, `${two(Math.floor(next / 60))}:${two(next % 60)}`);
+        });
+        return button;
+    };
+    const earlier = step('−', -15);
+    const later = step('+', 15);
+    const save = new St.Button({label: 'Enable', style_class: 'ac-button ac-button-accent', can_focus: true});
+    const pause = new St.Button({label: 'Pause', style_class: 'ac-button', can_focus: true, visible: false});
+    const controls = [earlier, later, save, pause];
+    for (const control of controls)
+        control.connect('key-focus-in', () => scrollIntoView?.(moreDrawer.box));
+    add(scheduleRow, lbl('Daily updates', 'ac-upd-title', {x_expand: true}), earlier, time, later, save, pause);
+    const hint = wrapped('Updates user tools, repositories and skills. System packages still need approval.',
+        'ac-upd-sub', {x_expand: true});
+    add(moreDrawer.body, scheduleRow, status, hint);
+    let busy = false;
+    let destroyed = false;
+    async function configure(args) {
+        if (busy || destroyed)
+            return;
+        busy = true;
+        for (const control of controls)
+            control.reactive = control.can_focus = false;
+        setText(status, args[0] === 'status' ? 'Checking schedule…' : 'Saving schedule…');
+        try {
+            const bin = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'ai-control-schedule']);
+            const proc = Gio.Subprocess.new([bin, ...args],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+            const output = await new Promise((resolve, reject) => {
+                proc.communicate_utf8_async(null, null, (p, result) => {
+                    try {
+                        const [, stdout] = p.communicate_utf8_finish(result);
+                        resolve(stdout);
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+            });
+            if (destroyed)
+                return;
+            if (!proc.get_successful())
+                throw new Error('Schedule command failed');
+            const state = JSON.parse(output);
+            const on = state.enabled && state.active;
+            setText(time, state.time);
+            save.label = on ? 'Save' : 'Enable';
+            setVisible(pause, state.enabled || state.active);
+            setText(status, on ? `Every day at ${state.time} local time` :
+                state.enabled || state.active ? 'Schedule needs attention. Enable to repair.' : 'Automatic updates are off');
+        } catch (_e) {
+            if (!destroyed)
+                setText(status, 'Could not verify the schedule. Run ai-control schedule status.');
+        } finally {
+            busy = false;
+            if (!destroyed) {
+                for (const control of controls)
+                    control.reactive = control.can_focus = true;
+                scheduleFit?.();
+            }
+        }
+    }
+    save.connect('clicked', () => configure(['daily', time.text]));
+    pause.connect('clicked', () => configure(['off']));
     moreDrawer.body.add_child(moreRow);
     page.add_child(moreDrawer.box);
 
@@ -206,6 +285,6 @@ export function createUpdatesTab({
         actor: page,
         updateSnapshot,
         getBadgeLevel: (snap, errorMsg = null) => computeUpdatesBadgeLevel(snap, errorMsg),
-        destroy() {},
+        destroy() { destroyed = true; },
     };
 }
